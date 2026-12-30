@@ -314,3 +314,23 @@ THE SOFTWARE.
 - **EngineHook** (`git.gtahub.st/EngineHook/EngineHook`, `dfd0ad8`, GPL-3.0-or-later): the approach of starting reads together as soon as their places are known, and of keeping it only for programs that were timed with it (`crates/enginehook-shader-tuning/src/early_reads.rs`), followed by hand in the mesh programs `18bbb989c875c8fb`, `5cde73a584c9955a` and `b7a81f5b96f4ca93` (`shaders/native`). By its `NOTICE`, EngineHook descends from **Leila**, **larp** and **VIctory** (GPL-3.0-or-later).
 - **EngineHook** (`dfd0ad8`, `crates/enginehook-shader-tuning/src/early_reads.rs`, GPL-3.0-or-later): the antialiasing resolve's reads at known places started together, `reads-antialias`, adapted in `shaders/native/df11dcd012cd7382.compute.hlsl`.
 - **EngineHook** (`shader-tuning` crate, GPL-3.0-or-later): Native's screen trace (`cb6adcc6da2613ff`) and contact-shadow march (`191ecaed66eea3b1`) read four steps together after its `sun_march`; the light loop (`5cf00dc39042edaf`) and the sun's cascade rows (`191ecaed66eea3b1`) start the reads with known places together after its `early_reads`; the probe gather (`6bb493a39685ddcc`) reads its best ray only where that is used, after its `late_lines`. Written anew in HLSL, with the same output bits.
+
+## OpenRage (`or-io`)
+
+The launcher reads GTA VI's RPF9 archives with `or-io` from <https://github.com/ragetools/openrage> (revision `5f5c0d5d`), without its bundled key
+snapshots. `launcher/src-tauri/src/mods/library/rpf9.rs` follows its in-place patch planner (`rpf9/gta6_patch.rs`).
+
+MIT License
+
+Copyright (c) 2026 OpenRage contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
