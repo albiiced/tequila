@@ -143,6 +143,24 @@ const ROUTE_READ_NEXT: usize = ROUTE_READ + ROUTE_READ_BYTES.len();
 static ROUTE_COUNTS: [std::sync::atomic::AtomicU64; 256] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 256];
 static ROUTE_PROBE_HOOKED: AtomicBool = AtomicBool::new(false);
+static FORCE_ROUTE_LO: AtomicU32 = AtomicU32::new(256);
+static FORCE_ROUTE_HI: AtomicU32 = AtomicU32::new(0);
+
+/// Parses a diagnostic range like `"29-32"` or `"12"` for `LARP_DS_FORCE_ROUTE`.
+/// Returns `(lo, hi)` inclusive, or `None` when unset/invalid.
+fn parse_route_range(raw: Option<&str>) -> Option<(u8, u8)> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (a, b) = match text.split_once('-').or_else(|| text.split_once("..")) {
+        Some((lo, hi)) => (lo.trim(), hi.trim()),
+        None => (text, text),
+    };
+    let lo: u8 = a.parse().ok()?;
+    let hi: u8 = b.parse().ok()?;
+    (lo <= hi).then_some((lo, hi))
+}
 
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
@@ -1285,7 +1303,17 @@ unsafe fn hook_route_probe(base: usize, size: usize) {
         tracing::warn!("haptics: route histogram not installed, stub out of rel32 range");
         return;
     };
-    let code = route_probe_stub(ROUTE_COUNTS.as_ptr() as usize, base + ROUTE_READ_NEXT);
+    if let Some((lo, hi)) = parse_route_range(std::env::var("LARP_DS_FORCE_ROUTE").ok().as_deref()) {
+        FORCE_ROUTE_LO.store(u32::from(lo), Ordering::Relaxed);
+        FORCE_ROUTE_HI.store(u32::from(hi), Ordering::Relaxed);
+        tracing::info!(lo, hi, "haptics: forcing mixer route range to controller speaker (route 6) for testing");
+    }
+    let code = route_probe_stub(
+        ROUTE_COUNTS.as_ptr() as usize,
+        FORCE_ROUTE_LO.load(Ordering::Relaxed),
+        FORCE_ROUTE_HI.load(Ordering::Relaxed),
+        base + ROUTE_READ_NEXT,
+    );
     // SAFETY: freshly allocated RWX page and verified 7-byte instruction at `site`.
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
@@ -1300,21 +1328,33 @@ unsafe fn hook_route_probe(base: usize, size: usize) {
     tracing::info!(site = format_args!("{site:#x}"), "haptics: route histogram probe installed");
 }
 
-/// Runs `movsx edi, byte ptr [rsi+0x52e]`, increments `counters[route_u8]`, preserves `rax`/`rcx`
-/// and jumps to `back`. Flags are overwritten by `test rdx, rdx` at `ROUTE_READ_NEXT`.
-fn route_probe_stub(counters: usize, back: usize) -> [u8; 44] {
-    let mut c = [0u8; 44];
-    c[0..7].copy_from_slice(&ROUTE_READ_BYTES);
-    c[7] = 0x50; // push rax
-    c[8] = 0x51; // push rcx
-    c[9..13].copy_from_slice(&[0x40, 0x0f, 0xb6, 0xcf]); // movzx ecx, dil
-    c[13..15].copy_from_slice(&[0x48, 0xb8]); // mov rax, imm64
-    c[15..23].copy_from_slice(&(counters as u64).to_le_bytes());
-    c[23..28].copy_from_slice(&[0xf0, 0x48, 0xff, 0x04, 0xc8]); // lock inc qword ptr [rax+rcx*8]
-    c[28] = 0x59; // pop rcx
-    c[29] = 0x58; // pop rax
-    c[30..36].copy_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp [rip+0]
-    c[36..44].copy_from_slice(&(back as u64).to_le_bytes());
+/// Runs `movsx edi, byte ptr [rsi+0x52e]`, increments `counters[route_u8]`, optionally forces
+/// `edi = 6` when `force_lo <= route_u8 <= force_hi`, preserves `rax`/`rcx` and jumps to `back`.
+/// Flags are overwritten by `test rdx, rdx` at `ROUTE_READ_NEXT`.
+fn route_probe_stub(counters: usize, force_lo: u32, force_hi: u32, back: usize) -> [u8; 64] {
+    let mut c = [0u8; 64];
+    let mut i = 0;
+    let mut push = |bytes: &[u8]| {
+        c[i..i + bytes.len()].copy_from_slice(bytes);
+        i += bytes.len();
+    };
+    push(&ROUTE_READ_BYTES); // 0..7: movsx edi, byte ptr [rsi+0x52e]
+    push(&[0x50, 0x51]); // 7..9: push rax; push rcx
+    push(&[0x40, 0x0f, 0xb6, 0xcf]); // 9..13: movzx ecx, dil
+    push(&[0x48, 0xb8]); // 13..15: mov rax, imm64
+    push(&(counters as u64).to_le_bytes()); // 15..23
+    push(&[0xf0, 0x48, 0xff, 0x04, 0xc8]); // 23..28: lock inc qword ptr [rax+rcx*8]
+    if force_lo <= force_hi && force_hi <= 255 {
+        push(&[0x80, 0xf9, force_lo as u8]); // cmp cl, lo
+        push(&[0x72, 0x0a]); // jb skip (+10)
+        push(&[0x80, 0xf9, force_hi as u8]); // cmp cl, hi
+        push(&[0x77, 0x05]); // ja skip (+5)
+        push(&[0xbf, 0x06, 0x00, 0x00, 0x00]); // mov edi, 6
+    }
+    push(&[0x59, 0x58]); // pop rcx; pop rax
+    push(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp [rip+0]
+    push(&(back as u64).to_le_bytes());
+    let _ = i;
     c
 }
 
@@ -2507,12 +2547,10 @@ mod tests {
             let stub_addr = stub_page as usize;
             let back_addr = stub_addr + 64;
             let wrap_addr = stub_addr + 128;
-            let code = route_probe_stub(counters.as_ptr() as usize, back_addr);
+            let code = route_probe_stub(counters.as_ptr() as usize, 256, 0, back_addr);
             stub_page.copy_from_nonoverlapping(code.as_ptr(), code.len());
             // back: mov eax, edi; ret
             stub_page.add(64).copy_from_nonoverlapping([0x89, 0xf8, 0xc3].as_ptr(), 3);
-            // wrap(rcx=voice): push rsi; push rdi; push rbx; mov rsi, rcx; mov rax, 0x1234; mov rcx, 0x5678; call stub; pop rbx; pop rdi; pop rsi; ret
-            // Simpler: save rsi/rdi, set rsi=rcx, call stub (returns edi in eax via back), restore rsi/rdi.
             let mut w = vec![
                 0x56, // push rsi
                 0x57, // push rdi
@@ -2532,13 +2570,29 @@ mod tests {
                 voice[0x52e] = route;
                 assert_eq!(call(voice.as_ptr()), i32::from(route as i8));
             }
+            // Now test forcing 29..=32 to route 6 while still counting original routes.
+            let forced = route_probe_stub(counters.as_ptr() as usize, 29, 32, back_addr);
+            stub_page.copy_from_nonoverlapping(forced.as_ptr(), forced.len());
+            for (route, expect) in [(28u8, 28i32), (29, 6), (31, 6), (32, 6), (33, 33)] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), expect);
+            }
             let _ = VirtualFree(stub_page.cast(), 0, MEM_RELEASE);
         }
         assert_eq!(counters[0].load(Ordering::Relaxed), 1);
         assert_eq!(counters[2].load(Ordering::Relaxed), 1);
         assert_eq!(counters[6].load(Ordering::Relaxed), 2);
+        assert_eq!(counters[28].load(Ordering::Relaxed), 1);
+        assert_eq!(counters[29].load(Ordering::Relaxed), 1);
+        assert_eq!(counters[32].load(Ordering::Relaxed), 1);
+        assert_eq!(counters[33].load(Ordering::Relaxed), 1);
         assert_eq!(counters[0x7e].load(Ordering::Relaxed), 1);
         assert_eq!(counters[0xfe].load(Ordering::Relaxed), 1);
+        assert_eq!(parse_route_range(Some("29-32")), Some((29, 32)));
+        assert_eq!(parse_route_range(Some("12..13")), Some((12, 13)));
+        assert_eq!(parse_route_range(Some("108")), Some((108, 108)));
+        assert_eq!(parse_route_range(Some("32-29")), None);
+        assert_eq!(parse_route_range(Some("")), None);
     }
 
     #[test]
