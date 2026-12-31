@@ -1203,25 +1203,45 @@ unsafe fn hook_line_play(base: usize, size: usize) {
         );
         return;
     }
+    let site = base + LINE_PLAY;
     // SAFETY: eight whole pushes of a function in mapped code; the hook has its signature.
     let res = unsafe {
-        larp_loader::detour(base + LINE_PLAY, &LINE_PLAY_PROLOGUE, &[], ours as usize, &LINE_PLAY_ORIGINAL)
+        larp_loader::detour(site, &LINE_PLAY_PROLOGUE, &[], ours as usize, &LINE_PLAY_ORIGINAL)
     };
-    if let Err(err) = res {
-        let got = match peek::<12>(base + LINE_PLAY) {
-            Some(actual) => format!("{actual:02x?}"),
-            None => "unreadable".to_owned(),
-        };
-        tracing::warn!(
-            error = ?err,
-            bytes = %got,
-            base = format_args!("{base:#x}"),
-            size = format_args!("{size:#x}"),
-            "haptics: speech lines are not logged, detour failed"
-        );
-    } else {
+    if res.is_ok() {
         tracing::info!("haptics: speech line_play probe installed");
+        return;
     }
+    if let Some(existing) = peek::<12>(site)
+        && existing[0] == 0xE9
+        && existing[6..12] == LINE_PLAY_PROLOGUE[6..12]
+    {
+        let rel = i32::from_le_bytes([existing[1], existing[2], existing[3], existing[4]]);
+        let target = (site + 5).wrapping_add(rel as isize as usize);
+        LINE_PLAY_ORIGINAL.store(target, Ordering::Release);
+        match unsafe { larp_loader::callhook::redirect_jmp_chain(site, ours as usize) } {
+            Ok(()) => {
+                tracing::info!(existing = format_args!("{target:#x}"), "haptics: speech line_play probe chained onto existing jmp");
+                return;
+            }
+            Err(chain_err) => {
+                tracing::warn!(error = ?chain_err, existing = format_args!("{target:#x}"), "haptics: speech lines are not logged, chain failed");
+                return;
+            }
+        }
+    }
+    let err = res.unwrap_err();
+    let got = match peek::<12>(site) {
+        Some(actual) => format!("{actual:02x?}"),
+        None => "unreadable".to_owned(),
+    };
+    tracing::warn!(
+        error = ?err,
+        bytes = %got,
+        base = format_args!("{base:#x}"),
+        size = format_args!("{size:#x}"),
+        "haptics: speech lines are not logged, detour failed"
+    );
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
