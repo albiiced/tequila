@@ -717,7 +717,7 @@ impl State {
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
         tickhold::synced_to(if makes || chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();
-        let paced = self.generated.on() || chain.intel.is_some() || makes;
+        let paced = paces_itself(self.generated.on(), chain.intel.is_some(), makes, dlss, chain.streamline.is_some());
         let (done, mut more) = match &mut chain.intel {
             Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
             None => (out.present(paced, false), 0),
@@ -733,6 +733,12 @@ impl State {
         self.shown += 1;
         Ok(true)
     }
+}
+
+/// Whether a present is left to whoever paces the generated pictures, without [`refresh::wait`] before it. While DLSS's are asked for through Streamline's
+/// buffers that is also so of a frame shown alone: a wait on the screen's refreshes before such a present made runs of frames of 50 ms and more.
+fn paces_itself(ours: bool, intels: bool, makes: bool, dlss: bool, streamlines: bool) -> bool {
+    ours || intels || makes || dlss && streamlines
 }
 
 impl Drop for State {
@@ -2168,6 +2174,20 @@ fn chain_setup_warms_the_first_panel_and_format_changes_before_any_overlay() {
     // SAFETY: created on this thread and no longer used for presents.
     unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
     assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn a_frame_shown_alone_through_streamline_waits_for_no_refresh_while_dlss_is_asked_for() {
+    // (Ours, Intel's, made: none of these, as for a menu or a frame with nothing to be made of.)
+    assert!(paces_itself(false, false, false, true, true));
+    // Streamline's buffers without DLSS's pictures, DLSS asked for with the ordinary ones, and neither: as before.
+    assert!(!paces_itself(false, false, false, false, true));
+    assert!(!paces_itself(false, false, false, true, false));
+    assert!(!paces_itself(false, false, false, false, false));
+    // Whoever generates still paces its own.
+    assert!(paces_itself(true, false, false, false, false));
+    assert!(paces_itself(false, true, false, false, false));
+    assert!(paces_itself(false, false, true, true, true));
 }
 
 #[test]
