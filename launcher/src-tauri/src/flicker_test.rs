@@ -1,5 +1,5 @@
-//! The flicker test: the native version plays the scene `native/docs/scenes/pengvin-flicker.txt` (a fixed camera at
-//! sunny noon, `native/docs/BENCHMARK_PENGVIN.md`) on a copy of the player's data, and writes its pictures and
+//! The flicker test: the native version plays the scene `native/docs/scenes/flicker-test.txt` (a fixed camera at
+//! sunny noon, `native/docs/FLICKER_BENCHMARK.md`) on a copy of the player's data, and writes its pictures and
 //! `summary.json` into a new folder for every run. It has nothing to do with the benchmark of `benchmark.rs`.
 
 use std::{
@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::{Reply, players, process, reply, saves};
 
-const SCENE: &str = include_str!("../../../native/docs/scenes/pengvin-flicker.txt");
+const SCENE: &str = include_str!("../../../native/docs/scenes/flicker-test.txt");
 const FOLDER: &str = "benchmark";
 const RUNS: &str = "flicker-tests";
 const SUMMARY: &str = "summary.json";
