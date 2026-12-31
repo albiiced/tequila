@@ -157,34 +157,82 @@ static SPCHDSP_BASE: AtomicUsize = AtomicUsize::new(0);
 
 type SpchDspAcquire = unsafe extern "system" fn(usize, u32, u32) -> usize;
 
-fn log_spchdsp_acquire(caller: usize, pool: usize, owner_key: u32, speaker_hash: u32, item: usize) {
+/// `route_hash` in `line_play` `params+0x60` for phone-call conversation lines
+/// (non-call ambient and world dialogue lines carry `0xffffffff`).
+const PHONE_ROUTE_HASH: u32 = 0x0008_77b9;
+static PHONE_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Subset of `PHONE_SLOTS` actively redirected to route 6 (zero unless `speaker_live() && !ONLY_RADIO`).
+static PHONE_ROUTING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PHONE_ROUTE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_PHONE_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn phone_voices_allowed() -> bool {
+    PHONE_ROUTE_ENABLED.load(Ordering::Relaxed)
+        && SPEAKER.load(Ordering::Relaxed)
+        && !ONLY_RADIO.load(Ordering::Relaxed)
+        && speaker_live()
+}
+
+fn sync_phone_routing() {
+    let mask = if phone_voices_allowed() {
+        PHONE_SLOTS.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    PHONE_ROUTING.store(mask, Ordering::Release);
+}
+
+fn set_phone_slot(route: i32, is_phone: bool) {
+    if !(107..=114).contains(&route) {
+        return;
+    }
+    let bit = 1u8 << (route - 107) as u32;
+    if is_phone {
+        PHONE_SLOTS.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        PHONE_SLOTS.fetch_and(!bit, Ordering::AcqRel);
+    }
+    sync_phone_routing();
+}
+
+fn log_spchdsp_acquire(caller: usize, pool: usize, owner_key: u32, speaker_hash: u32, item: usize, is_phone: bool) {
     let base = SPCHDSP_BASE.load(Ordering::Relaxed);
     if base == 0 || pool != base.wrapping_add(SPCHDSP_POOL) || item == 0 {
         return;
     }
     let route = peek_u32(item, 0x10).map(|v| v as i32);
-    let effect_idx = peek_u32(item, 0x14).map(|v| v as i32);
-    tracing::info!(
-        caller = format_args!("{caller:#x}"),
-        route = ?route,
-        effect_idx = ?effect_idx,
-        owner_key = format_args!("{owner_key:#010x}"),
-        speaker_hash = format_args!("{speaker_hash:#010x}"),
-        "haptics: spchdsp acquire"
-    );
+    if let Some(route) = route {
+        set_phone_slot(route, is_phone);
+    }
+    if LOG.load(Ordering::Relaxed) {
+        let effect_idx = peek_u32(item, 0x14).map(|v| v as i32);
+        tracing::info!(
+            caller = format_args!("{caller:#x}"),
+            route = ?route,
+            effect_idx = ?effect_idx,
+            owner_key = format_args!("{owner_key:#010x}"),
+            speaker_hash = format_args!("{speaker_hash:#010x}"),
+            phone = is_phone,
+            "haptics: spchdsp acquire"
+        );
+    }
 }
 
 unsafe extern "system" fn spchdsp_acquire_a(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
     let target = SPCHDSP_BASE.load(Ordering::Acquire).wrapping_add(SPCHDSP_ACQUIRE);
     let item = unsafe { std::mem::transmute::<usize, SpchDspAcquire>(target)(pool, owner_key, speaker_hash) };
-    log_spchdsp_acquire(SPCHDSP_CALL_A, pool, owner_key, speaker_hash, item);
+    log_spchdsp_acquire(SPCHDSP_CALL_A, pool, owner_key, speaker_hash, item, false);
     item
 }
 
 unsafe extern "system" fn spchdsp_acquire_b(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
     let target = SPCHDSP_BASE.load(Ordering::Acquire).wrapping_add(SPCHDSP_ACQUIRE);
     let item = unsafe { std::mem::transmute::<usize, SpchDspAcquire>(target)(pool, owner_key, speaker_hash) };
-    log_spchdsp_acquire(SPCHDSP_CALL_B, pool, owner_key, speaker_hash, item);
+    let is_phone = IN_PHONE_LINE.with(std::cell::Cell::get);
+    log_spchdsp_acquire(SPCHDSP_CALL_B, pool, owner_key, speaker_hash, item, is_phone);
     item
 }
 
@@ -703,6 +751,7 @@ fn refresh_route_six() {
     if RADIO_WAS_ON.swap(on, Ordering::Relaxed) != on {
         RADIO_GEN.fetch_add(1, Ordering::Relaxed);
     }
+    sync_phone_routing();
 }
 
 fn set_playing(playing: bool) {
@@ -1269,14 +1318,20 @@ fn speech_line_text(info: &SpeechLine, speaker_live: bool, result: u8) -> String
     )
 }
 
-/// The title's line start, logged once it has run: the route it takes sets the
-/// player index. Changes nothing.
+/// The title's line start: marks phone-call lines on this thread so the `SpchDsp`
+/// pool acquire inside it routes their voice slot to the controller speaker when
+/// `dsSpeaker = "all"`. Logs line fields when `LARP_HAPTICS_LOG=1`.
 unsafe extern "system" fn line_play(line: usize, params: usize) -> u8 {
+    let is_phone = peek_u32(params, 0x60) == Some(PHONE_ROUTE_HASH);
+    let prev = IN_PHONE_LINE.with(|flag| flag.replace(is_phone));
     let original = LINE_PLAY_ORIGINAL.load(Ordering::Acquire);
     // SAFETY: the trampoline runs the displaced pushes and jumps back.
     let result = unsafe { std::mem::transmute::<usize, LinePlay>(original)(line, params) };
-    let info = read_speech_line(line, params);
-    tracing::info!("haptics: speech line_play {}", speech_line_text(&info, speaker_live(), result));
+    IN_PHONE_LINE.with(|flag| flag.set(prev));
+    if LOG.load(Ordering::Relaxed) {
+        let info = read_speech_line(line, params);
+        tracing::info!("haptics: speech line_play {}", speech_line_text(&info, speaker_live(), result));
+    }
     result
 }
 
@@ -1371,7 +1426,8 @@ unsafe fn hook_route_probe(base: usize, size: usize) {
         tracing::info!(lo, hi, "haptics: forcing mixer route range to controller speaker (route 6) for testing");
     }
     let code = route_probe_stub(
-        ROUTE_COUNTS.as_ptr() as usize,
+        LOG.load(Ordering::Relaxed).then_some(ROUTE_COUNTS.as_ptr() as usize),
+        PHONE_ROUTING.as_ptr() as usize,
         FORCE_ROUTE_LO.load(Ordering::Relaxed),
         FORCE_ROUTE_HI.load(Ordering::Relaxed),
         base + ROUTE_READ_NEXT,
@@ -1390,28 +1446,44 @@ unsafe fn hook_route_probe(base: usize, size: usize) {
     tracing::info!(site = format_args!("{site:#x}"), "haptics: route histogram probe installed");
 }
 
-/// Runs `movsx edi, byte ptr [rsi+0x52e]`, increments `counters[route_u8]`, optionally forces
-/// `edi = 6` when `force_lo <= route_u8 <= force_hi`, preserves `rax`/`rcx` and jumps to `back`.
+/// Runs `movsx edi, byte ptr [rsi+0x52e]`, optionally counts `route_u8`, redirects
+/// `edi = 6` when `route_u8` is in `107..=114` and its bit is set in `*phone_mask`
+/// (or in `force_lo..=force_hi` for testing), preserves `rax`/`rcx` and jumps to `back`.
 /// Flags are overwritten by `test rdx, rdx` at `ROUTE_READ_NEXT`.
-fn route_probe_stub(counters: usize, force_lo: u32, force_hi: u32, back: usize) -> [u8; 64] {
-    let mut c = [0u8; 64];
+fn route_probe_stub(counters: Option<usize>, phone_mask: usize, force_lo: u32, force_hi: u32, back: usize) -> [u8; 96] {
+    let mut c = [0u8; 96];
     let mut i = 0;
     let mut push = |bytes: &[u8]| {
         c[i..i + bytes.len()].copy_from_slice(bytes);
         i += bytes.len();
     };
-    push(&ROUTE_READ_BYTES); // 0..7: movsx edi, byte ptr [rsi+0x52e]
-    push(&[0x50, 0x51]); // 7..9: push rax; push rcx
-    push(&[0x40, 0x0f, 0xb6, 0xcf]); // 9..13: movzx ecx, dil
-    push(&[0x48, 0xb8]); // 13..15: mov rax, imm64
-    push(&(counters as u64).to_le_bytes()); // 15..23
-    push(&[0xf0, 0x48, 0xff, 0x04, 0xc8]); // 23..28: lock inc qword ptr [rax+rcx*8]
+    push(&ROUTE_READ_BYTES); // movsx edi, byte ptr [rsi+0x52e]
+    push(&[0x50, 0x51]); // push rax; push rcx
+    push(&[0x40, 0x0f, 0xb6, 0xcf]); // movzx ecx, dil
+    if let Some(counters) = counters {
+        push(&[0x48, 0xb8]); // mov rax, counters
+        push(&(counters as u64).to_le_bytes());
+        push(&[0xf0, 0x48, 0xff, 0x04, 0xc8]); // lock inc qword ptr [rax+rcx*8]
+    }
     if force_lo <= force_hi && force_hi <= 255 {
         push(&[0x80, 0xf9, force_lo as u8]); // cmp cl, lo
-        push(&[0x72, 0x0a]); // jb skip (+10)
+        push(&[0x72, 0x0a]); // jb +10
         push(&[0x80, 0xf9, force_hi as u8]); // cmp cl, hi
-        push(&[0x77, 0x05]); // ja skip (+5)
+        push(&[0x77, 0x05]); // ja +5
         push(&[0xbf, 0x06, 0x00, 0x00, 0x00]); // mov edi, 6
+    }
+    if phone_mask != 0 {
+        // if (route - 107) <= 7 && (phone_mask >> (route - 107)) & 1 != 0 { edi = 6; }
+        push(&[0x83, 0xe9, 107]); // sub ecx, 107
+        push(&[0x83, 0xf9, 7]); // cmp ecx, 7
+        push(&[0x77, 0x17]); // ja skip (+23: 10+3+3+2+5)
+        push(&[0x48, 0xb8]); // mov rax, phone_mask (10 bytes)
+        push(&(phone_mask as u64).to_le_bytes());
+        push(&[0x0f, 0xb6, 0x00]); // movzx eax, byte ptr [rax] (3 bytes)
+        push(&[0x0f, 0xa3, 0xc8]); // bt eax, ecx (3 bytes)
+        push(&[0x73, 0x05]); // jnc skip (+5) (2 bytes)
+        push(&[0xbf, 0x06, 0x00, 0x00, 0x00]); // mov edi, 6 (5 bytes)
+        // Check skip distance from end of `ja`: 10 + 3 + 3 + 2 + 5 = 23 (0x17)!
     }
     push(&[0x59, 0x58]); // pop rcx; pop rax
     push(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp [rip+0]
@@ -1468,14 +1540,6 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         return;
     }
     LOG.store(crate::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
-    if LOG.load(Ordering::Relaxed) {
-        // SAFETY: the caller's promise.
-        unsafe {
-            hook_line_play(base, size);
-            hook_route_probe(base, size);
-            hook_spchdsp_probe(base, size);
-        }
-    }
     BAND.store(ps5_feel, Ordering::Relaxed);
     GAIN.store(
         gain_from_env(feel.gain).to_bits(),
@@ -1486,6 +1550,16 @@ pub(super) unsafe fn install(base: usize, size: usize) {
     let speaker = only_radio || speaker_enabled(asked.as_deref());
     SPEAKER.store(speaker, Ordering::Relaxed);
     ONLY_RADIO.store(only_radio, Ordering::Relaxed);
+    let route_phone_voices = should_hook_pad_speaker(speaker, crate::ds4_audio::route().is_some()) && !only_radio;
+    PHONE_ROUTE_ENABLED.store(route_phone_voices, Ordering::Relaxed);
+    if LOG.load(Ordering::Relaxed) || route_phone_voices {
+        // SAFETY: the caller's promise.
+        unsafe {
+            hook_line_play(base, size);
+            hook_route_probe(base, size);
+            hook_spchdsp_probe(base, size);
+        }
+    }
     let bt_speaker = parse_haptics_setting(std::env::var("LARP_DS_BT_SPEAKER").ok().as_deref());
     BT_SPEAKER.store(bt_speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
@@ -2608,12 +2682,12 @@ mod tests {
         assert!(!stub_page.is_null());
         unsafe {
             let stub_addr = stub_page as usize;
-            let back_addr = stub_addr + 64;
-            let wrap_addr = stub_addr + 128;
-            let code = route_probe_stub(counters.as_ptr() as usize, 256, 0, back_addr);
+            let back_addr = stub_addr + 128;
+            let wrap_addr = stub_addr + 192;
+            let code = route_probe_stub(Some(counters.as_ptr() as usize), 0, 256, 0, back_addr);
             stub_page.copy_from_nonoverlapping(code.as_ptr(), code.len());
             // back: mov eax, edi; ret
-            stub_page.add(64).copy_from_nonoverlapping([0x89, 0xf8, 0xc3].as_ptr(), 3);
+            stub_page.add(128).copy_from_nonoverlapping([0x89, 0xf8, 0xc3].as_ptr(), 3);
             let mut w = vec![
                 0x56, // push rsi
                 0x57, // push rdi
@@ -2627,18 +2701,40 @@ mod tests {
                 0x5e, // pop rsi
                 0xc3, // ret
             ]);
-            stub_page.add(128).copy_from_nonoverlapping(w.as_ptr(), w.len());
+            stub_page.add(192).copy_from_nonoverlapping(w.as_ptr(), w.len());
             let call: unsafe extern "system" fn(*const u8) -> i32 = std::mem::transmute(wrap_addr);
             for route in [0u8, 2, 6, 6, 0x7e, 0xfe] {
                 voice[0x52e] = route;
                 assert_eq!(call(voice.as_ptr()), i32::from(route as i8));
             }
             // Now test forcing 29..=32 to route 6 while still counting original routes.
-            let forced = route_probe_stub(counters.as_ptr() as usize, 29, 32, back_addr);
+            let forced = route_probe_stub(Some(counters.as_ptr() as usize), 0, 29, 32, back_addr);
             stub_page.copy_from_nonoverlapping(forced.as_ptr(), forced.len());
             for (route, expect) in [(28u8, 28i32), (29, 6), (31, 6), (32, 6), (33, 33)] {
                 voice[0x52e] = route;
                 assert_eq!(call(voice.as_ptr()), expect);
+            }
+            let phone_mask = std::sync::atomic::AtomicU8::new((1 << 0) | (1 << 1) | (1 << 7)); // routes 107, 108, 114
+            let masked = route_probe_stub(None, phone_mask.as_ptr() as usize, 256, 0, back_addr);
+            stub_page.copy_from_nonoverlapping(masked.as_ptr(), masked.len());
+            for (route, expect) in [
+                (106u8, 106i32),
+                (107, 6),
+                (108, 6),
+                (109, 109),
+                (113, 113),
+                (114, 6),
+                (115, 115),
+                (2, 2),
+                (0xfe, -2),
+            ] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), expect, "route={route}");
+            }
+            phone_mask.store(0, Ordering::Relaxed);
+            for route in [107u8, 108, 114] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), i32::from(route));
             }
             let _ = VirtualFree(stub_page.cast(), 0, MEM_RELEASE);
         }
