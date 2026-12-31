@@ -146,6 +146,68 @@ static ROUTE_PROBE_HOOKED: AtomicBool = AtomicBool::new(false);
 static FORCE_ROUTE_LO: AtomicU32 = AtomicU32::new(256);
 static FORCE_ROUTE_HI: AtomicU32 = AtomicU32::new(0);
 
+/// Pool of 8 `SpchDsp` submix groups (routes 107..=114), acquired via `0x840AA0`.
+const SPCHDSP_POOL: usize = 0xaa3_68e8;
+const SPCHDSP_ACQUIRE: usize = 0x84_0aa0;
+const SPCHDSP_CALL_A: usize = 0x195_b7dd;
+const SPCHDSP_CALL_A_BYTES: [u8; 5] = [0xe8, 0xbe, 0x52, 0xee, 0xfe];
+const SPCHDSP_CALL_B: usize = 0x2a9_c37e;
+const SPCHDSP_CALL_B_BYTES: [u8; 5] = [0xe8, 0x1d, 0x47, 0xda, 0xfd];
+static SPCHDSP_BASE: AtomicUsize = AtomicUsize::new(0);
+
+type SpchDspAcquire = unsafe extern "system" fn(usize, u32, u32) -> usize;
+
+fn log_spchdsp_acquire(caller: usize, pool: usize, owner_key: u32, speaker_hash: u32, item: usize) {
+    let base = SPCHDSP_BASE.load(Ordering::Relaxed);
+    if base == 0 || pool != base.wrapping_add(SPCHDSP_POOL) || item == 0 {
+        return;
+    }
+    let route = peek_u32(item, 0x10).map(|v| v as i32);
+    let effect_idx = peek_u32(item, 0x14).map(|v| v as i32);
+    tracing::info!(
+        caller = format_args!("{caller:#x}"),
+        route = ?route,
+        effect_idx = ?effect_idx,
+        owner_key = format_args!("{owner_key:#010x}"),
+        speaker_hash = format_args!("{speaker_hash:#010x}"),
+        "haptics: spchdsp acquire"
+    );
+}
+
+unsafe extern "system" fn spchdsp_acquire_a(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
+    let target = SPCHDSP_BASE.load(Ordering::Acquire).wrapping_add(SPCHDSP_ACQUIRE);
+    let item = unsafe { std::mem::transmute::<usize, SpchDspAcquire>(target)(pool, owner_key, speaker_hash) };
+    log_spchdsp_acquire(SPCHDSP_CALL_A, pool, owner_key, speaker_hash, item);
+    item
+}
+
+unsafe extern "system" fn spchdsp_acquire_b(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
+    let target = SPCHDSP_BASE.load(Ordering::Acquire).wrapping_add(SPCHDSP_ACQUIRE);
+    let item = unsafe { std::mem::transmute::<usize, SpchDspAcquire>(target)(pool, owner_key, speaker_hash) };
+    log_spchdsp_acquire(SPCHDSP_CALL_B, pool, owner_key, speaker_hash, item);
+    item
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_spchdsp_probe(base: usize, size: usize) {
+    SPCHDSP_BASE.store(base, Ordering::Release);
+    for (rva, bytes, ours) in [
+        (SPCHDSP_CALL_A, &SPCHDSP_CALL_A_BYTES, spchdsp_acquire_a as SpchDspAcquire as usize),
+        (SPCHDSP_CALL_B, &SPCHDSP_CALL_B_BYTES, spchdsp_acquire_b as SpchDspAcquire as usize),
+    ] {
+        if rva + bytes.len() > size {
+            tracing::warn!(site = format_args!("{rva:#x}"), "haptics: spchdsp probe skipped, past image size");
+            continue;
+        }
+        let site = base + rva;
+        match unsafe { larp_loader::call_site(site, bytes, ours) } {
+            Ok(()) => tracing::info!(site = format_args!("{site:#x}"), rva = format_args!("{rva:#x}"), "haptics: spchdsp acquire probe installed"),
+            Err(error) => tracing::warn!(%error, rva = format_args!("{rva:#x}"), "haptics: spchdsp acquire probe skipped"),
+        }
+    }
+}
+
 /// Parses a diagnostic range like `"29-32"` or `"12"` for `LARP_DS_FORCE_ROUTE`.
 /// Returns `(lo, hi)` inclusive, or `None` when unset/invalid.
 fn parse_route_range(raw: Option<&str>) -> Option<(u8, u8)> {
@@ -1411,6 +1473,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         unsafe {
             hook_line_play(base, size);
             hook_route_probe(base, size);
+            hook_spchdsp_probe(base, size);
         }
     }
     BAND.store(ps5_feel, Ordering::Relaxed);
@@ -2420,7 +2483,7 @@ mod player {
                         .iter_mut()
                         .zip(&speaker_frames[..got_speaker])
                     {
-                        *dst = (src[0] * spk_gain).clamp(-1.0, 1.0);
+                        *dst = soft_limit(src[0] * spk_gain);
                     }
                     speaker_mono[got_speaker..].fill(0.0);
                     speaker_tail = BT_SPEAKER_TAIL;
