@@ -135,6 +135,15 @@ const LINE_NAME_MAX: usize = 96;
 /// Room for effect hashes in a line's parameters.
 const LINE_EFFECTS_MAX: usize = 4;
 
+/// `movsx edi, byte ptr [rsi+0x52e]` — where the mixer reads each voice's output route.
+/// Hooked only under `LARP_HAPTICS_LOG` to count which routes see activity during calls.
+const ROUTE_READ: usize = 0x4de_6766;
+const ROUTE_READ_BYTES: [u8; 7] = [0x0f, 0xbe, 0xbe, 0x2e, 0x05, 0x00, 0x00];
+const ROUTE_READ_NEXT: usize = ROUTE_READ + ROUTE_READ_BYTES.len();
+static ROUTE_COUNTS: [std::sync::atomic::AtomicU64; 256] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static ROUTE_PROBE_HOOKED: AtomicBool = AtomicBool::new(false);
+
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
 /// The mixer's and the controller's rate.
@@ -1244,6 +1253,82 @@ unsafe fn hook_line_play(base: usize, size: usize) {
     );
 }
 
+/// # Safety
+/// As [`install`].
+unsafe fn hook_route_probe(base: usize, size: usize) {
+    if ROUTE_READ + ROUTE_READ_BYTES.len() > size {
+        tracing::warn!(
+            site = format_args!("{ROUTE_READ:#x}"),
+            size = format_args!("{size:#x}"),
+            "haptics: route histogram not installed, offset is past image size"
+        );
+        return;
+    }
+    let site = base + ROUTE_READ;
+    // SAFETY: mapped image checked above.
+    let actual = unsafe { std::slice::from_raw_parts(site as *const u8, ROUTE_READ_BYTES.len()) };
+    if actual != ROUTE_READ_BYTES {
+        tracing::warn!(
+            bytes = %format!("{actual:02x?}"),
+            site = format_args!("{site:#x}"),
+            "haptics: route histogram not installed, bytes differ"
+        );
+        return;
+    }
+    let page = unsafe { alloc_near(base) };
+    if page.is_null() {
+        tracing::warn!("haptics: route histogram not installed, alloc_near failed");
+        return;
+    }
+    let stub = page as usize;
+    let Ok(rel) = i32::try_from(stub as i64 - (site + 5) as i64) else {
+        tracing::warn!("haptics: route histogram not installed, stub out of rel32 range");
+        return;
+    };
+    let code = route_probe_stub(ROUTE_COUNTS.as_ptr() as usize, base + ROUTE_READ_NEXT);
+    // SAFETY: freshly allocated RWX page and verified 7-byte instruction at `site`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+    }
+    let mut jump = [0xe9, 0, 0, 0, 0, 0x90, 0x90];
+    jump[1..5].copy_from_slice(&rel.to_le_bytes());
+    if !unsafe { write_image(site, &jump) } {
+        tracing::warn!("haptics: route histogram not installed, write_image failed");
+        return;
+    }
+    ROUTE_PROBE_HOOKED.store(true, Ordering::Release);
+    tracing::info!(site = format_args!("{site:#x}"), "haptics: route histogram probe installed");
+}
+
+/// Runs `movsx edi, byte ptr [rsi+0x52e]`, increments `counters[route_u8]`, preserves `rax`/`rcx`
+/// and jumps to `back`. Flags are overwritten by `test rdx, rdx` at `ROUTE_READ_NEXT`.
+fn route_probe_stub(counters: usize, back: usize) -> [u8; 44] {
+    let mut c = [0u8; 44];
+    c[0..7].copy_from_slice(&ROUTE_READ_BYTES);
+    c[7] = 0x50; // push rax
+    c[8] = 0x51; // push rcx
+    c[9..13].copy_from_slice(&[0x40, 0x0f, 0xb6, 0xcf]); // movzx ecx, dil
+    c[13..15].copy_from_slice(&[0x48, 0xb8]); // mov rax, imm64
+    c[15..23].copy_from_slice(&(counters as u64).to_le_bytes());
+    c[23..28].copy_from_slice(&[0xf0, 0x48, 0xff, 0x04, 0xc8]); // lock inc qword ptr [rax+rcx*8]
+    c[28] = 0x59; // pop rcx
+    c[29] = 0x58; // pop rax
+    c[30..36].copy_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp [rip+0]
+    c[36..44].copy_from_slice(&(back as u64).to_le_bytes());
+    c
+}
+
+fn take_route_histogram() -> String {
+    let mut out = Vec::new();
+    for (route, slot) in ROUTE_COUNTS.iter().enumerate() {
+        let count = slot.swap(0, Ordering::Relaxed);
+        if count != 0 {
+            out.push(format!("{route}:{count}"));
+        }
+    }
+    out.join(",")
+}
+
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it).
@@ -1283,7 +1368,10 @@ pub(super) unsafe fn install(base: usize, size: usize) {
     LOG.store(crate::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if LOG.load(Ordering::Relaxed) {
         // SAFETY: the caller's promise.
-        unsafe { hook_line_play(base, size) };
+        unsafe {
+            hook_line_play(base, size);
+            hook_route_probe(base, size);
+        }
     }
     BAND.store(ps5_feel, Ordering::Relaxed);
     GAIN.store(
@@ -2383,6 +2471,12 @@ mod player {
                     headphones,
                     "haptics: bluetooth levels"
                 );
+                if super::ROUTE_PROBE_HOOKED.load(Ordering::Relaxed) {
+                    let routes = super::take_route_histogram();
+                    if !routes.is_empty() {
+                        tracing::info!(%routes, "haptics: route histogram");
+                    }
+                }
                 logged = Instant::now();
                 log_ticks = 0;
                 log_audio_pkts = 0;
@@ -2400,6 +2494,52 @@ mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_probe_stub_counts_bytes_and_preserves_regs() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let counters: [std::sync::atomic::AtomicU64; 256] =
+            [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+        let mut voice = [0u8; 0x530];
+        let stub_page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as *mut u8;
+        assert!(!stub_page.is_null());
+        unsafe {
+            let stub_addr = stub_page as usize;
+            let back_addr = stub_addr + 64;
+            let wrap_addr = stub_addr + 128;
+            let code = route_probe_stub(counters.as_ptr() as usize, back_addr);
+            stub_page.copy_from_nonoverlapping(code.as_ptr(), code.len());
+            // back: mov eax, edi; ret
+            stub_page.add(64).copy_from_nonoverlapping([0x89, 0xf8, 0xc3].as_ptr(), 3);
+            // wrap(rcx=voice): push rsi; push rdi; push rbx; mov rsi, rcx; mov rax, 0x1234; mov rcx, 0x5678; call stub; pop rbx; pop rdi; pop rsi; ret
+            // Simpler: save rsi/rdi, set rsi=rcx, call stub (returns edi in eax via back), restore rsi/rdi.
+            let mut w = vec![
+                0x56, // push rsi
+                0x57, // push rdi
+                0x48, 0x89, 0xce, // mov rsi, rcx
+                0x48, 0xb8, // mov rax, stub_addr
+            ];
+            w.extend_from_slice(&(stub_addr as u64).to_le_bytes());
+            w.extend_from_slice(&[
+                0xff, 0xd0, // call rax (back executes ret back here)
+                0x5f, // pop rdi
+                0x5e, // pop rsi
+                0xc3, // ret
+            ]);
+            stub_page.add(128).copy_from_nonoverlapping(w.as_ptr(), w.len());
+            let call: unsafe extern "system" fn(*const u8) -> i32 = std::mem::transmute(wrap_addr);
+            for route in [0u8, 2, 6, 6, 0x7e, 0xfe] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), i32::from(route as i8));
+            }
+            let _ = VirtualFree(stub_page.cast(), 0, MEM_RELEASE);
+        }
+        assert_eq!(counters[0].load(Ordering::Relaxed), 1);
+        assert_eq!(counters[2].load(Ordering::Relaxed), 1);
+        assert_eq!(counters[6].load(Ordering::Relaxed), 2);
+        assert_eq!(counters[0x7e].load(Ordering::Relaxed), 1);
+        assert_eq!(counters[0xfe].load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn a_speech_line_is_read_and_formatted_within_bounds() {
