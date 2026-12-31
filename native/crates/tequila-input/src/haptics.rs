@@ -1195,14 +1195,32 @@ unsafe extern "system" fn line_play(line: usize, params: usize) -> u8 {
 /// As [`install`].
 unsafe fn hook_line_play(base: usize, size: usize) {
     let ours: LinePlay = line_play;
-    let placed = LINE_PLAY + LINE_PLAY_PROLOGUE.len() <= size
-        // SAFETY: eight whole pushes of a function in mapped code; the hook has its signature.
-        && unsafe {
-            larp_loader::detour(base + LINE_PLAY, &LINE_PLAY_PROLOGUE, &[], ours as usize, &LINE_PLAY_ORIGINAL)
-        }
-        .is_ok();
-    if !placed {
-        tracing::warn!("haptics: speech lines are not logged, the title's line start is not as expected");
+    if LINE_PLAY + LINE_PLAY_PROLOGUE.len() > size {
+        tracing::warn!(
+            line_play = format_args!("{LINE_PLAY:#x}"),
+            size = format_args!("{size:#x}"),
+            "haptics: speech lines are not logged, offset is past image size"
+        );
+        return;
+    }
+    // SAFETY: eight whole pushes of a function in mapped code; the hook has its signature.
+    let res = unsafe {
+        larp_loader::detour(base + LINE_PLAY, &LINE_PLAY_PROLOGUE, &[], ours as usize, &LINE_PLAY_ORIGINAL)
+    };
+    if let Err(err) = res {
+        let got = match peek::<12>(base + LINE_PLAY) {
+            Some(actual) => format!("{actual:02x?}"),
+            None => "unreadable".to_owned(),
+        };
+        tracing::warn!(
+            error = ?err,
+            bytes = %got,
+            base = format_args!("{base:#x}"),
+            size = format_args!("{size:#x}"),
+            "haptics: speech lines are not logged, detour failed"
+        );
+    } else {
+        tracing::info!("haptics: speech line_play probe installed");
     }
 }
 
