@@ -469,7 +469,22 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     // SAFETY: the slot is in the mapped image's read-only data; the original is known before it is replaced.
     let placed = unsafe { larp_loader::patch(base + APPLY_SLOT_RVA, &original.to_le_bytes(), &ours.to_le_bytes()) };
     if let Err(error) = placed {
-        tracing::warn!(%error, "adaptive triggers: none, the pad apply slot is not as expected");
+        let slot = base + APPLY_SLOT_RVA;
+        let actual = if APPLY_SLOT_RVA + 8 <= size {
+            // SAFETY: inside the mapped image bounds checked above.
+            let raw = unsafe { std::ptr::read_unaligned(slot as *const usize) };
+            format!("{raw:#x}")
+        } else {
+            "out-of-bounds".to_owned()
+        };
+        tracing::warn!(
+            %error,
+            slot = format_args!("{slot:#x}"),
+            expected = format_args!("{original:#x}"),
+            actual = %actual,
+            base = format_args!("{base:#x}"),
+            "adaptive triggers: none, the pad apply slot is not as expected"
+        );
         return;
     }
     if !hooks_enabled() {
