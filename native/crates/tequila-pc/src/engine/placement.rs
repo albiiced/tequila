@@ -3,8 +3,9 @@
 //! The engine lays its threads out for fourteen equal processors. A PC may have two kinds, and one of the slower ones is no place for a thread a frame
 //! waits for. So where the faster kind has fourteen processors or more, all of the game's threads stay on it, and Windows spreads them there. Of an
 //! AMD with two halves it is the half with the larger cache, or the first. Pipelines made ahead while one plays go to the others. Where the halves have
-//! twelve processors each (7900X, 7900X3D), the renderer's own threads go to the others too, as in Tequila. Where nothing is bound, the threads had
-//! better stay off slow cores that are away from the large cache (Intel's Core Ultra).
+//! twelve processors each (7900X, 7900X3D), the renderer's own threads go to the others too, as in Tequila. A half with a larger cache than the other
+//! holds the game from eight processors on (7950X3D with SMT off). Where nothing is bound, the threads had better stay off slow cores that are away
+//! from the large cache (Intel's Core Ultra).
 //!
 //! - `LARP_CORES`, on what Tequila's names stand for here:
 //!   - `auto` or `ccd`: the above. Smaller cache groups (e.g. four cores on Zen 2) stay together. `fast`: the same without the second half of an AMD, which stays idle.
@@ -116,6 +117,7 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     let mut over: Vec<(u64, u64)> = caches.iter().filter(|c| c.0 != 0 && c.1 & fast != 0).copied().collect();
     let shared = over.iter().fold(0, |all, c| all | c.1 & known);
     let largest = over.iter().map(|c| c.0).max().unwrap_or(0);
+    let uneven = known & !fast == 0 && over.iter().any(|c| c.0 < largest);
     over.retain(|c| c.0 == largest);
     over.sort_unstable_by_key(|c| c.1.trailing_zeros());
     // One large enough by itself, of several alike; else all of them.
@@ -129,6 +131,8 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
         _ => one.unwrap_or_else(|| over.iter().fold(0, |all, c| all | c.1 & fast)),
     };
     let better = if whole & allowed != 0 { whole & allowed } else { fast & allowed };
+    // The one group with the larger cache (V-Cache) is worth holding to with fewer processors than the console has.
+    let cached = uneven && over.len() == 1 && (over[0].1 & fast & allowed).count_ones() >= 8;
     let rest = fast & allowed & !better;
     if halved && rest.count_ones() >= 8 && known & !fast == 0 && (better == whole || enough(better)) {
         return Placement { bound: Some(better as usize), ours: Some(rest as usize), behind: Some(rest as usize), ..Default::default() };
@@ -140,7 +144,7 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
             let ones = cores.iter().map(|c| c.1 & better).fold(0, |all, c| all | c & c.wrapping_neg());
             [ones, better].into_iter().find(|&m| m != 0 && m != allowed).map(|m| m as usize)
         }
-        _ => (better != allowed && enough(better)).then_some(better as usize),
+        _ => (better != allowed && (enough(better) || cached)).then_some(better as usize),
     };
     // The other half of such an AMD, or the slower ones beside the same cache.
     let halves = mode == Mode::Auto && bound.is_some() && rest.count_ones() >= 8 && known & !fast == 0;
@@ -660,6 +664,24 @@ mod tests {
         // (Only a part of the first half is the process's.)
         assert_eq!(select(&cores(0, 0, 12, 2), &[(32, 0xFFF), (32, 0xFF_F000)], 0xFF_F003, Mode::Auto).bound, None);
         assert_eq!(placed(&[cores(0, 0, 8, 2)], &[(96, low)]), Placement::default());
+    }
+
+    #[test]
+    fn a_larger_cache_holds_the_game_from_eight_processors() {
+        // 7950X3D with SMT off: eight and eight, one with the larger cache.
+        let (low, high) = (0xFF_u64, 0xFF00_u64);
+        let both = cores(0, 0, 16, 1);
+        for (a, b, first, other) in [(96, 32, low, high), (32, 96, high, low)] {
+            let caches = [(a, low), (b, high)];
+            let at = select(&both, &caches, 0xFFFF, Mode::Auto);
+            assert_eq!(at, Placement { bound: Some(first as usize), behind: Some(other as usize), ..Default::default() });
+            assert_eq!(select(&both, &caches, 0xFFFF, Mode::Fast), Placement { bound: Some(first as usize), ..Default::default() });
+        }
+        // Seven of its processors are the process's.
+        assert_eq!(select(&both, &[(96, low), (32, high)], 0xFF7F, Mode::Auto).bound, None);
+        // Alike caches, and six with the larger one.
+        assert_eq!(select(&both, &[(32, low), (32, high)], 0xFFFF, Mode::Auto), Placement::default());
+        assert_eq!(select(&cores(0, 0, 12, 1), &[(96, 0x3F), (32, 0xFC0)], 0xFFF, Mode::Auto), Placement::default());
     }
 
     #[test]

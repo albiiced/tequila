@@ -873,6 +873,55 @@ unsafe fn stream_copy(from: *const u8, to: *mut u8, len: usize) {
     }
 }
 
+/// Copies bytes that may lie in write-combined memory of the card. There a plain load fetches from the card every time, while a streaming
+/// load takes a whole line at once. On cached memory a streaming load is a plain one.
+///
+/// # Safety
+/// The ranges are disjoint and valid for `len` bytes, and nobody writes the source meanwhile. Nothing outside them is touched.
+pub(super) unsafe fn wc_read(from: *const u8, to: *mut u8, len: usize) {
+    let head = (from as usize).wrapping_neg() & 15;
+    // SAFETY: the caller's; the feature is there.
+    unsafe {
+        if len >= head + 16 && std::is_x86_feature_detected!("sse4.1") {
+            stream_read(from, to, len, head);
+        } else {
+            std::ptr::copy_nonoverlapping(from, to, len);
+        }
+    }
+}
+
+/// # Safety
+/// As for [`wc_read`]; `from + head` lies on 16 bytes, and `head <= len`.
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_read(from: *const u8, to: *mut u8, len: usize, head: usize) {
+    use std::arch::x86_64::{_mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
+    // SAFETY: every streaming load is of 16 aligned bytes inside the source; every store is inside the destination.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        // Streaming loads are weakly ordered: none may take a line fetched before the writes that came first.
+        _mm_mfence();
+        let mut i = head;
+        while len - i >= 64 {
+            let source = from.add(i).cast();
+            let a = _mm_stream_load_si128(source);
+            let b = _mm_stream_load_si128(source.add(1));
+            let c = _mm_stream_load_si128(source.add(2));
+            let d = _mm_stream_load_si128(source.add(3));
+            let target = to.add(i).cast();
+            _mm_storeu_si128(target, a);
+            _mm_storeu_si128(target.add(1), b);
+            _mm_storeu_si128(target.add(2), c);
+            _mm_storeu_si128(target.add(3), d);
+            i += 64;
+        }
+        while len - i >= 16 {
+            _mm_storeu_si128(to.add(i).cast(), _mm_stream_load_si128(from.add(i).cast()));
+            i += 16;
+        }
+        std::ptr::copy_nonoverlapping(from.add(i), to.add(i), len - i);
+    }
+}
+
 /// One fence for all the runs of a write, including when backing a subsequent granule fails. The common case (one step, no
 /// self-copies in the middle) remembers just a range, even across fragmented heaps.
 #[derive(Default)]
@@ -2945,7 +2994,14 @@ impl Space {
             let n = (GRANULE - at % GRANULE).min(len - done);
             let Some(from) = self.pointer(at) else { return false };
             // SAFETY: inside one granule, which has memory; the caller's for the other side.
-            unsafe { std::ptr::copy_nonoverlapping(from, to.add(done as usize), n as usize) };
+            unsafe {
+                // (The title's own memory shown in place lies at its own address, and is cached.)
+                if from as u64 == at {
+                    std::ptr::copy_nonoverlapping(from, to.add(done as usize), n as usize);
+                } else {
+                    wc_read(from, to.add(done as usize), n as usize);
+                }
+            }
             done += n;
         }
         true
@@ -3176,6 +3232,56 @@ mod tests {
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
     fn bytes_of(n: usize, len: u32) -> Vec<u8> {
         (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(n as u32 * 0x9e37) >> 3) as u8 ^ n as u8).collect()
+    }
+
+    #[test]
+    fn streaming_read_matches_a_plain_copy_and_leaves_the_guards_alone() {
+        let tile = GRANULE as usize;
+        let sizes = [
+            0, 1, 2, 7, 15, 16, 17, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097,
+            tile - 1, tile, tile + 1, 3 * tile + 89,
+        ];
+        let src: Vec<u8> = (0..5 * tile).map(|i| (i.wrapping_mul(37) ^ (i >> 7) ^ (i >> 16)) as u8).collect();
+        let mut got = vec![0u8; 4 * tile];
+        let mut want = vec![0u8; 4 * tile];
+        // The first place in the source that lies on a granule.
+        let seam = tile + ((src.as_ptr() as usize).wrapping_neg() & (tile - 1));
+        for &n in &sizes {
+            // At a granule's beginning, on every alignment; before it, across it and ending on it.
+            let befores = (0..=65).chain([n / 2, n.saturating_sub(1), n, n + 1]).map(|b| b.min(tile));
+            for (which, before) in befores.enumerate() {
+                for after in [0, 1, 15] {
+                    let from = seam - before + after;
+                    let to = 16 + (which + after) % 16;
+                    let past = to + n + 64;
+                    got[..past].fill(0xa5);
+                    want[..past].fill(0xa5);
+                    want[to..to + n].copy_from_slice(&src[from..from + n]);
+                    // SAFETY: both ranges lie in their vectors.
+                    unsafe { wc_read(src[from..from + n].as_ptr(), got[to..to + n].as_mut_ptr(), n) };
+                    assert!(got[..past] == want[..past], "{n} bytes from {from} to {to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reads_of_card_memory_match_across_granules() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).unwrap();
+        let base = 7u64 << 30;
+        let len = 4 * GRANULE;
+        space.hold(base, len).expect("held");
+        let src = bytes_of(1, len as u32);
+        // SAFETY: held memory of our own, which nobody else writes.
+        unsafe { space.write(base, src.as_ptr(), len) }.expect("written");
+        for (offset, n) in [(0, len), (1, 15), (3, 16), (7, 33), (GRANULE - 5, 10), (GRANULE - 16, 32), (GRANULE - 1, 2 * GRANULE + 3)] {
+            let mut got = vec![0xa5u8; n as usize + 2];
+            // SAFETY: inside what was written, with room for it.
+            assert!(unsafe { space.read(base + offset, got[1..].as_mut_ptr(), n) });
+            assert!(got[1..=n as usize] == src[offset as usize..(offset + n) as usize], "{n} bytes at {offset}");
+            assert_eq!((got[0], got[n as usize + 1]), (0xa5, 0xa5));
+        }
     }
 
     #[test]

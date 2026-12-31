@@ -21,6 +21,10 @@ static BESIDE: AtomicBool = AtomicBool::new(false);
 const FREE: u64 = 512 << 20;
 /// So much of the PC's memory, and of what Windows can promise of it, is left to others.
 const OTHERS: u64 = 2 << 30;
+/// With less than this free a card of more than 10 GiB counts as tight ([`Pressure::sample`]). The streaming target
+/// (`pressure::target_for`) never keeps more than this free, so it does not act before this does: tight from
+/// `used > room - ROOMY_HEADROOM`, thinning and eviction from `used > room - margin`, with `margin <= ROOMY_HEADROOM`.
+pub(super) const ROOMY_HEADROOM: u64 = 1 << 30;
 
 /// Published by the files worker from its local DXGI sample, after the player's cap. The other allocators need no driver call or lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,7 +197,7 @@ fn usual_headroom(room: u64, fg: bool) -> u64 {
     } else if room <= SMALL {
         1536 << 20
     } else {
-        1 << 30
+        ROOMY_HEADROOM
     }
 }
 
@@ -518,6 +522,15 @@ mod tests {
                 assert_eq!(sample(enter + 256 * MIB), Small);
                 assert_eq!(sample(enter + 1), Small);
             }
+        }
+    }
+
+    #[test]
+    fn the_streaming_target_of_a_roomy_card_never_acts_before_the_tight_line() {
+        const MIB: u64 = 1 << 20;
+        for room in (10_241..=25_000).step_by(97).map(|mib| mib * MIB) {
+            let (_, target) = super::super::pressure::target_for(room, room + 1024 * MIB);
+            assert!(room - target <= usual_headroom(room, false), "{room}");
         }
     }
 

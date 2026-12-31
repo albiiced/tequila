@@ -372,6 +372,8 @@ async fn start_flicker_test(
     state: State<'_, Launcher>,
     config: Config,
     scene_path: Option<PathBuf>,
+    scene_ids: Option<Vec<String>>,
+    length_scale: Option<f32>,
 ) -> Reply<()> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -380,7 +382,7 @@ async fn start_flicker_test(
             .try_lock()
             .map_err(|_| "Another launcher operation is in progress".to_owned())?;
         let _settings = state.settings_io.lock().unwrap();
-        let request = flicker_test::Request { scene: scene_path };
+        let request = flicker_test::Request { scene: scene_path, scene_ids, length_scale };
         reply(state.runner.start(app, &state.base, config, process::Kind::Play, Values::default(), false, Some(&request)))
     })
     .await
@@ -1495,6 +1497,7 @@ fn main() {
             benchmark::latest_benchmark_result,
             start_flicker_test,
             flicker_test::flicker_test_history,
+            flicker_test::flicker_test_scenes,
             flicker_test::open_flicker_test_folder,
         ])
         .run(tauri::generate_context!())

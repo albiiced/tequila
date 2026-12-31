@@ -43,10 +43,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         hit_out[px] = SKY_HIT;
         return;
     }
+    if (stock > HOLE) return;
     float4 surface = in_normal.Load(int3(px, 0));
     float roughness = saturate(surface.w);
     float len2 = dot(surface.xyz, surface.xyz);
-    if (!(roughness < glossy_roughness) || stock > HOLE || !(len2 > 0.25)) return;
+    if (!(roughness < glossy_roughness) || !(len2 > 0.25)) return;
 
     float z = LinearZ(depth);
     float3 P = Position(px, z);

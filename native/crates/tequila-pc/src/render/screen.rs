@@ -606,6 +606,7 @@ impl State {
                     let (device, pass, warp, keeps, holds) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps, &mut flight.holds);
                     through.records(told, Record {
                         device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps, holds,
+                        shines: hdr::laid_as_light(chain.bright, picture_is),
                         ui, panes: &panes, sheets: &mut self.sheets, done, window: (buffer, *view), drawn: &mut drawn,
                     })
                 }
@@ -1651,7 +1652,7 @@ impl Pass {
             tracing::warn!(step, why, format = format.0, "PC renderer: overlay prewarm step failed");
             failed.push(step);
         };
-        for (draw, step) in [(Draw::Picture, "picture"), (Draw::InlinePanel, "inline panel"), (Draw::Panel, "CBV panel")] {
+        for (draw, step) in [(Draw::Picture, "picture"), (Draw::Split, "two targets"), (Draw::InlinePanel, "inline panel"), (Draw::Panel, "CBV panel")] {
             if draw == Draw::Panel && self.pane_signature.is_none() {
                 continue;
             }
@@ -2206,7 +2207,8 @@ fn chain_setup_warms_the_first_panel_and_format_changes_before_any_overlay() {
         if warm {
             assert_eq!(has(Draw::Panel), cbv);
             assert!(has(Draw::InlinePanel));
-            assert_eq!(s.pass.made.len(), 2 + usize::from(cbv));
+            assert!(has(Draw::Split));
+            assert_eq!(s.pass.made.len(), 3 + usize::from(cbv));
             assert_eq!(s.pass.slots.pages.len(), 1);
             let (page, _) = &s.pass.slots.pages[0];
             // SAFETY: both references are held by the screen.

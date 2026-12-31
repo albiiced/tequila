@@ -55,14 +55,14 @@ const FELL_THROUGH: f32 = -100.0;
 /// The player's middle is this far above its feet.
 pub(crate) const MIDDLE: f32 = 1.03;
 /// After arriving the player stands still until the place has loaded:
-/// collision around the player, and (when the title's count of reads of
-/// texture memory not yet shown is known) fewer than `LOAD_QUIET_UNSHOWN` of
-/// them in a `LOAD_WINDOW_MS` window; never less than `LOAD_LEAST_MS`, never
-/// more than `LOAD_MOST_MS`.
-const LOAD_LEAST_MS: u128 = 2_000;
+/// collision around the player, and (when the count of texture reads and loads
+/// is known) fewer than `LOAD_QUIET_STREAMED` of them in the last
+/// `LOAD_WINDOW_MS` window; never less than `LOAD_LEAST_MS`, never more than
+/// `LOAD_MOST_MS`.
+const LOAD_LEAST_MS: u128 = 3_000;
 const LOAD_MOST_MS: u128 = 20_000;
 const LOAD_WINDOW_MS: u128 = 1_000;
-const LOAD_QUIET_UNSHOWN: u64 = 100;
+const LOAD_QUIET_STREAMED: u64 = 100;
 /// The picture's camera this near the player shows the player's place: on
 /// foot the title keeps it a few metres behind.
 pub(super) const CAMERA_M: f32 = 25.0;
@@ -86,34 +86,34 @@ enum Loaded {
 struct Load {
     from_ms: u128,
     window_ms: u128,
-    window_unshown: Option<u64>,
-    /// Reads of unshown texture memory in the last closed window.
+    window_streamed: Option<u64>,
+    /// Texture reads and loads in the last closed window.
     last: Option<u64>,
     windows: u32,
     frames: u32,
 }
 
 impl Load {
-    fn new(now_ms: u128, unshown: Option<u64>) -> Self {
-        Load { from_ms: now_ms, window_ms: now_ms, window_unshown: unshown, last: None, windows: 0, frames: 0 }
+    fn new(now_ms: u128, streamed: Option<u64>) -> Self {
+        Load { from_ms: now_ms, window_ms: now_ms, window_streamed: streamed, last: None, windows: 0, frames: 0 }
     }
 
-    /// One frame of the wait. Gives the reads of the window that closed on
+    /// One frame of the wait. Gives the count of the window that closed on
     /// this frame (`Some(None)` when the count is unknown), and whether the
     /// place has loaded. Without the count, collision and the least wait
     /// decide.
-    fn tick(&mut self, now_ms: u128, unshown: Option<u64>, collision: bool) -> (Option<Option<u64>>, Loaded) {
+    fn tick(&mut self, now_ms: u128, streamed: Option<u64>, collision: bool) -> (Option<Option<u64>>, Loaded) {
         self.frames += 1;
         let mut closed = None;
         if now_ms.saturating_sub(self.window_ms) >= LOAD_WINDOW_MS {
-            let reads = unshown.zip(self.window_unshown).map(|(now, was)| now.saturating_sub(was));
+            let reads = streamed.zip(self.window_streamed).map(|(now, was)| now.saturating_sub(was));
             closed = Some(reads);
             self.last = reads;
             self.windows += 1;
             self.window_ms = now_ms;
-            self.window_unshown = unshown;
+            self.window_streamed = streamed;
         }
-        let quiet = unshown.is_none() || (self.windows > 0 && self.last.is_some_and(|n| n < LOAD_QUIET_UNSHOWN));
+        let quiet = streamed.is_none() || (self.windows > 0 && self.last.is_some_and(|n| n < LOAD_QUIET_STREAMED));
         let waited = now_ms.saturating_sub(self.from_ms);
         let verdict = if waited >= LOAD_LEAST_MS && collision && quiet {
             Loaded::Ready
@@ -358,7 +358,7 @@ impl Go {
     fn loading(&mut self, frame: u32, world: &dyn World) -> Option<Result<(), String>> {
         let now = (self.ms)();
         let Some(mut load) = self.load else {
-            self.load = Some(Load::new(now, world.unshown()));
+            self.load = Some(Load::new(now, world.streamed()));
             tracing::info!(
                 "{} waits for the place to load: collision, {LOAD_LEAST_MS} to {LOAD_MOST_MS} ms, {}",
                 self.label(),
@@ -367,10 +367,10 @@ impl Go {
             return None;
         };
         let collision = world.collision_loaded();
-        let (closed, verdict) = load.tick(now, world.unshown(), collision);
+        let (closed, verdict) = load.tick(now, world.streamed(), collision);
         if let Some(reads) = closed {
             tracing::info!(
-                "{} loading: {} reads of unshown texture memory in the last window, collision {}, {}",
+                "{} loading: {} texture reads and loads in the last window, collision {}, {}",
                 self.label(),
                 reads.map_or_else(|| "?".to_owned(), |n| n.to_string()),
                 if collision { "loaded" } else { "not loaded" },
@@ -474,8 +474,8 @@ mod tests {
         assert_eq!(closed, Some(Some(20)));
         // Quiet and loaded, but under the least wait.
         assert_eq!(verdict, Loaded::Waiting);
-        assert_eq!(load.tick(1_999, Some(1_030), true).1, Loaded::Waiting);
-        assert_eq!(load.tick(2_000, Some(1_030), true).1, Loaded::Ready);
+        assert_eq!(load.tick(2_999, Some(1_030), true).1, Loaded::Waiting);
+        assert_eq!(load.tick(3_000, Some(1_030), true).1, Loaded::Ready);
     }
 
     #[test]
@@ -493,6 +493,25 @@ mod tests {
             assert!(ms < LOAD_MOST_MS, "never ready");
         };
         assert!(ready_at >= 6_000, "ready at {ready_at} ms while still busy");
+    }
+
+    #[test]
+    fn a_burst_after_a_quiet_window_holds_the_wait_until_the_next_quiet_one() {
+        let mut load = Load::new(0, Some(0));
+        assert_eq!(load.tick(1_000, Some(10), true).0, Some(Some(10)));
+        assert_eq!(load.tick(2_000, Some(5_010), true).1, Loaded::Waiting);
+        // Past the least wait, but the last window was busy.
+        assert_eq!(load.tick(3_000, Some(9_010), true), (Some(Some(4_000)), Loaded::Waiting));
+        assert_eq!(load.tick(4_000, Some(9_015), true), (Some(Some(5)), Loaded::Ready));
+    }
+
+    #[test]
+    fn a_place_that_never_goes_quiet_is_given_up_on_at_the_most() {
+        let mut load = Load::new(0, Some(0));
+        for second in 1..20 {
+            assert_eq!(load.tick(second * 1_000, Some(second as u64 * 1_000), true).1, Loaded::Waiting);
+        }
+        assert_eq!(load.tick(LOAD_MOST_MS, Some(20_000), true).1, Loaded::TimedOut);
     }
 
     #[test]
@@ -514,7 +533,7 @@ mod tests {
     fn without_the_count_collision_and_the_least_wait_decide() {
         let mut load = Load::new(0, None);
         assert_eq!(load.tick(1_000, None, true), (Some(None), Loaded::Waiting));
-        assert_eq!(load.tick(2_000, None, true).1, Loaded::Ready);
+        assert_eq!(load.tick(3_000, None, true).1, Loaded::Ready);
     }
 
     /// Ticks at `ms_per_tick` until the go ends; gives its end and the ticks it took.
@@ -537,8 +556,8 @@ mod tests {
         assert_eq!(end, Some(Ok(())));
         assert_eq!(*world.did.borrow(), ["go 100 200"]);
         // Placed at tick 0, seen there on the third tick after, the load wait
-        // begun on the next (at 400 ms) and ended 2 s on, at tick 24.
-        assert_eq!(frame, 24);
+        // begun on the next (at 400 ms) and ended 3 s on, at tick 34.
+        assert_eq!(frame, 34);
     }
 
     #[test]

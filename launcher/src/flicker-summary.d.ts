@@ -24,6 +24,7 @@ export interface FlickerRun {
   outcome: string
   error: string | null
   stops: FlickerStop[]
+  scenes: string[]
 }
 
 export function statusPill(status: string): { tone: 'ok' | 'danger' | 'warn' | 'neutral'; label: string }

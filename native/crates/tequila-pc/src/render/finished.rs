@@ -8,8 +8,9 @@
 //! Windows' file may also stay and lose some of what it had, and nothing says so: the names here then promise what is not there, and each such pipeline
 //! costs the driver 50 to 300 ms of work when a draw first wants it, though its first half is kept. The game counts those ([`Watch`]). With enough of them
 //! it leaves a mark ([`Mark`]), and the next step before play goes through all names once more: what Windows still has is loaded in a millisecond or two,
-//! and only what is gone is made. Once for each of Windows' files: if that does not help, it is not done at every start.
-//! `LARP_PC_STALE_CACHE_REPAIR=0` does without.
+//! and only what is gone is made. Windows may lose some again later, so it is done again, but not sooner than [`COOLDOWN`] after the last time and no
+//! more than [`REPAIRS`] times for each of Windows' files: where it does not help, it is not done at every start. `LARP_PC_STALE_CACHE_REPAIR=0` does
+//! without.
 //!
 //! AMD's driver has the finished code in files of its own, and what [`super::compiled`] keeps is next to nothing without them. When they are emptied (as
 //! its settings offer), Windows' file stays the one it was, and what a session draws with would be compiled whole while somebody plays, until enough of
@@ -109,6 +110,31 @@ const SLOW: Duration = Duration::from_millis(50);
 /// So many of those in one run are no accident. Of some 65 logs of 0.8.1 and 0.8.2 most had none, five had one and one had two; one had 4, and six had
 /// 7 to 36.
 const MANY: u32 = 6;
+/// So long after the names were gone through for that, it is not done again.
+const COOLDOWN: Duration = Duration::from_secs(24 * 3600);
+/// So many times at the most for one of Windows' files.
+const REPAIRS: u8 = 3;
+
+/// What comes of finding once more that Windows lost some.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Repair {
+    Now,
+    /// Not before so much time is over.
+    Cooling(Duration),
+    /// Done [`REPAIRS`] times.
+    Spent,
+}
+
+/// `done`: how many times it was done, and when last.
+fn may_repair(done: Option<(u8, SystemTime)>, now: SystemTime) -> Repair {
+    let Some((times, last)) = done else { return Repair::Now };
+    if times >= REPAIRS {
+        return Repair::Spent;
+    }
+    // (A clock set back counts as no time gone by.)
+    let left = COOLDOWN.saturating_sub(now.duration_since(last).unwrap_or_default());
+    if left.is_zero() { Repair::Now } else { Repair::Cooling(left) }
+}
 
 /// Whether what Windows lost is looked for and made again.
 pub(super) fn repairs() -> bool {
@@ -171,6 +197,19 @@ impl Mark {
 
     fn stands(&self, file: &Path) -> bool {
         std::fs::read(file).is_ok_and(|have| have == self.says)
+    }
+
+    /// How many times the names were gone through again because Windows lost some, and when last.
+    fn done(&self) -> Option<(u8, SystemTime)> {
+        let have = std::fs::read(&self.repaired).ok()?;
+        let times = match have.strip_prefix(&self.says[..])? {
+            // (Earlier versions did it once and wrote no number.)
+            [] => 1,
+            &[times] => times,
+            _ => return None,
+        };
+        let when = std::fs::metadata(&self.repaired).and_then(|m| m.modified()).ok()?;
+        Some((times, when))
     }
 
     /// The names are to be gone through again.
@@ -244,7 +283,14 @@ impl Mark {
         }
         // (First that it was done: whatever fails behind this, no start does it again and again.)
         let noted = lost.map_or(Ok(()), |times| self.note(times));
-        let renamed = noted.and_then(|()| if told { std::fs::rename(&self.stale, &self.repaired) } else { Ok(()) });
+        let renamed = noted.and_then(|()| {
+            if !told {
+                return Ok(());
+            }
+            let times = self.done().map_or(0, |(times, _)| times).saturating_add(1);
+            std::fs::rename(&self.stale, &self.repaired)?;
+            std::fs::write(&self.repaired, [&self.says[..], &[times]].concat())
+        });
         let done = renamed.and_then(|()| match std::fs::remove_file(&self.finished) {
             Err(why) if why.kind() != std::io::ErrorKind::NotFound => Err(why),
             _ => Ok(()),
@@ -274,12 +320,13 @@ impl Watch {
             return;
         }
         let what = format!("{MANY} pipelines recorded as finished each took the driver {} ms or more to rebuild: the driver shader cache dropped precompiled entries", SLOW.as_millis());
-        if self.mark.stands(&self.mark.repaired) {
-            tracing::warn!("PC renderer: {what}, although it was repaired before. It is not repaired again by itself");
-        } else if let Err(why) = std::fs::write(&self.mark.stale, &self.mark.says) {
-            tracing::warn!(%why, "PC renderer: {what}, and that could not be written down for the next start");
-        } else {
-            tracing::warn!("PC renderer: {what}. The next start checks them all and rebuilds only what is missing (LARP_PC_STALE_CACHE_REPAIR=0: not)");
+        match may_repair(self.mark.done(), SystemTime::now()) {
+            Repair::Spent => tracing::warn!("PC renderer: {what}, although it was repaired {REPAIRS} times. It is not repaired again by itself"),
+            Repair::Cooling(left) => tracing::warn!("PC renderer: {what}. It was repaired lately: no repair for another {} min", left.as_secs().div_ceil(60)),
+            Repair::Now => match std::fs::write(&self.mark.stale, &self.mark.says) {
+                Err(why) => tracing::warn!(%why, "PC renderer: {what}, and that could not be written down for the next start"),
+                Ok(()) => tracing::warn!("PC renderer: {what}. The next start checks them all and rebuilds only what is missing (LARP_PC_STALE_CACHE_REPAIR=0: not)"),
+            },
         }
     }
 }
@@ -383,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn what_windows_lost_is_looked_for_once() {
+    fn what_windows_lost_is_looked_for_again_only_after_a_while() {
         let at = stale_folder("finished-stale");
         let place = |name: &str, made| Place { name: name.into(), made, bytes: 0 };
         let (here, other) = (place("a", 5), place("b", 5));
@@ -404,13 +451,51 @@ mod tests {
         // Broken off and gone on with, what is done by then stays.
         open(&here).add(8);
         assert!(!mark(&here).settle() && open(&here).has(8));
-        // It did not help: that is said, and not done at every start.
+        // Soon after: that is said, and not done at the next start.
         slow(&here);
         assert!(!mark(&here).is_stale());
-        // Windows has another file: that one may be repaired once, too.
+        // Later it is done again, [`REPAIRS`] times in all.
+        let repaired = at.join("repaired-a.bin");
+        let later = || Pc::age(&repaired, 25);
+        for times in 2..=REPAIRS {
+            later();
+            slow(&here);
+            assert!(mark(&here).settle());
+            assert_eq!(mark(&here).done().unwrap().0, times);
+            open(&here).add(7);
+        }
+        later();
+        slow(&here);
+        assert!(!mark(&here).is_stale() && open(&here).has(7));
+        // What an earlier version wrote counts as once.
+        std::fs::write(&repaired, &mark(&here).says).unwrap();
+        assert_eq!(mark(&here).done().unwrap().0, 1);
+        slow(&here);
+        assert!(!mark(&here).is_stale());
+        later();
+        slow(&here);
+        assert!(mark(&here).is_stale());
+        // Windows has another file: what was done for the old one does not count.
         slow(&place("a", 6));
         assert!(mark(&place("a", 6)).settle());
+        assert_eq!(mark(&place("a", 6)).done().unwrap().0, 1);
         std::fs::remove_dir_all(at).unwrap();
+    }
+
+    #[test]
+    fn a_repair_waits_out_the_cooldown_and_ends() {
+        let now = SystemTime::UNIX_EPOCH + 100 * COOLDOWN;
+        let second = Duration::from_secs(1);
+        assert_eq!(may_repair(None, now), Repair::Now);
+        for times in 1..REPAIRS {
+            assert_eq!(may_repair(Some((times, now)), now), Repair::Cooling(COOLDOWN));
+            assert_eq!(may_repair(Some((times, now - COOLDOWN + second)), now), Repair::Cooling(second));
+            assert_eq!(may_repair(Some((times, now - COOLDOWN)), now), Repair::Now);
+            assert_eq!(may_repair(Some((times, now + second)), now), Repair::Cooling(COOLDOWN), "the clock was set back");
+        }
+        for times in [REPAIRS, u8::MAX] {
+            assert_eq!(may_repair(Some((times, SystemTime::UNIX_EPOCH)), now), Repair::Spent);
+        }
     }
 
     /// An AMD PC of a test's own: the files of the driver and ours, each as old as is said (in hours).

@@ -97,6 +97,10 @@ pub(super) const COLD_REST_TIGHT: u64 = 1200;
 pub(super) const COLD_REST_TIGHT_PRESSURE: u64 = 900;
 pub(super) const COLD_REST_ROOMY: u64 = 1800;
 pub(super) const COLD_REST_ROOMY_PRESSURE: u64 = 900;
+/// A target that came back waits twice as long after each return before it may go again, so often at the most.
+const COLD_DOUBLED: u32 = 3;
+/// Targets and depth textures from this size on are to stay on the card ([`keep_target`]).
+const KEEP_TARGET_BYTES: u64 = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColdMode {
@@ -137,6 +141,32 @@ struct ColdMeta {
     returns: u32,
     soon_returns: u32,
     evicted_at: u64,
+}
+
+/// What one look for cold targets may take.
+#[derive(Clone, Copy, Debug)]
+struct Sweep {
+    cap_bytes: u64,
+    /// How much has to go (`u64::MAX`: all the sweep may take).
+    excess: u64,
+    batch: usize,
+    /// Targets that came back and are pinned may go too, once nothing else that is cold is left.
+    last_resort: bool,
+}
+
+/// A large target or depth texture counts for more than what Direct3D gives it by itself when the card has not enough for everybody: what is
+/// drawn to in ordinary memory stalls every frame. `LARP_PC_RT_RESIDENCY_PRIORITY=0`: as Direct3D made it. (If it fails it counts as it did.)
+fn keep_target(device: &ID3D12Device10, resource: &ID3D12Resource, bytes: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if bytes < KEEP_TARGET_BYTES || !*ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_RESIDENCY_PRIORITY")) {
+        return;
+    }
+    let (Ok(device), Ok(memory)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else { return };
+    // SAFETY: a live resource of this device's; both lists live for the call.
+    let raised = unsafe { device.SetResidencyPriority(1, &Some(memory), &D3D12_RESIDENCY_PRIORITY_HIGH) };
+    #[cfg(test)]
+    tests::KEPT_TARGETS.set(tests::KEPT_TARGETS.get() + u32::from(raised.is_ok()));
+    let _ = raised;
 }
 
 /// `LARP_PC_RENDER_IDLE_TARGETS=1`: opt-in release of idle 4K targets (off by default because persistent-descriptor sampling is not tracked on the CPU).
@@ -1654,6 +1684,9 @@ impl Textures {
         if let Some(copies) = refill {
             copies.request(original, own_bytes);
         }
+        if flags & (TARGET | DEPTH) != 0 {
+            keep_target(&self.cards.device, &resource, own_bytes);
+        }
         // (What the engine makes while it starts is one of a kind, or all of the kind at once.)
         if let Some((spares, recipe)) = spares.filter(|_| as_asked && self.frame.load(Relaxed) >= REST_START) {
             spares.ask(recipe, own_bytes);
@@ -1931,9 +1964,11 @@ impl Textures {
     ///
     /// Nothing else goes. That no list wrote a texture for long does not say that none reads it: programs find it by the number of its place in the
     /// heap, and nobody is told. And the engine draws many things once and keeps them, so one that came back empty would stay empty.
-    fn trim(&self, now: u64, pressure: Pressure) {
+    ///
+    /// Twins go for `shortfall` bytes at the most, and [`AT_ONCE`] at a time (the last one may go beyond either). The bytes that went.
+    fn trim(&self, now: u64, pressure: Pressure, shortfall: u64) -> u64 {
         if !self.thrift.evict || !now.is_multiple_of(LOOKS) {
-            return;
+            return 0;
         }
         let tight = pressure == Pressure::Tight;
         let mut outlived = HashSet::new();
@@ -1947,9 +1982,10 @@ impl Textures {
         if !outlived.is_empty() && let Some(tell) = self.outlived.get() {
             self.counts.outlived.fetch_add(tell(&outlived) as u64, Relaxed);
         }
-        if !tight {
-            return;
+        if !tight || shortfall == 0 {
+            return 0;
         }
+        let most = shortfall.min(AT_ONCE);
         let mut idle: Vec<(u64, usize, Arc<Tex>)> = Vec::new();
         for shard in &self.live.shards {
             let by_object = shard.0.read().unwrap_or_else(|e| e.into_inner());
@@ -1962,7 +1998,7 @@ impl Textures {
         idle.sort_unstable_by_key(|&(used, object, _)| (used, object));
         let (mut count, mut bytes) = (0, 0);
         for (_, object, t) in idle {
-            if bytes >= AT_ONCE {
+            if bytes >= most {
                 break;
             }
             if let Some(went) = self.evict(object, &t) {
@@ -1972,6 +2008,27 @@ impl Textures {
         if count != 0 {
             tracing::info!("PC renderer: the card's memory is short: what shaders write in place of {count} depth textures goes, {} MiB nobody wrote for long", bytes >> 20);
         }
+        bytes
+    }
+
+    /// How much has to leave the card for it to be back where [`super::pressure::reclaim_goal`] wants it.
+    fn shortfall_now(&self) -> u64 {
+        let dedicated = card::get().map_or(0, |c| c.memory);
+        let [used, room] = {
+            let seen = card::seen();
+            if seen[1] != 0 { seen } else { card::memory_used().unwrap_or([0, 0]) }
+        };
+        if room == 0 {
+            // Nothing is known but that it is short: a little at a time.
+            return super::pressure::CUSHION;
+        }
+        // Down to where it no longer counts as short, the way back included ([`card::trim_short`]).
+        let short = card::short().then(|| {
+            let back = if limit::tuned(room) || card::adaptive_trim() { 256 << 20 } else { 0 };
+            limit::margin(room, card::fg_reserve()) + back
+        });
+        let goal = super::pressure::reclaim_goal(room, dedicated, card::governor::cache_target(), short);
+        super::pressure::shortfall(used, super::strayed::known(), goal)
     }
 
     fn failure(&self, why: String) {
@@ -1995,7 +2052,7 @@ impl Textures {
     pub(crate) fn starve(&self, frames: u64) {
         let now = (self.frame.load(Relaxed) + frames).next_multiple_of(LOOKS);
         self.frame.store(now, Relaxed);
-        self.trim(now, Pressure::Tight);
+        self.trim(now, Pressure::Tight, u64::MAX);
     }
 
     /// Twins for a texture no object has.
@@ -2524,13 +2581,13 @@ impl Textures {
 
     #[cfg(test)]
     pub(super) fn reclaim_cold_for_test(&self, tight_card: bool) -> u64 {
-        self.reclaim_cold_with(true, tight_card, Pressure::Normal, false)
+        self.reclaim_cold_with(true, tight_card, Pressure::Normal, false, 0)
     }
 
     /// Reclaims cold alias-pool render targets (`in_pool`, `>= 1 MiB`) back to `NULL` views and `Unborn`
     /// entries when VRAM exceeds the card tier's high-water mark, pinning recurring gameplay targets so
-    /// steady-state play avoids repeated `CreateCommittedResource3` rebirth hitches.
-    fn reclaim_cold_alias(&self) -> u64 {
+    /// steady-state play avoids repeated `CreateCommittedResource3` rebirth hitches. `going`: bytes already on their way out in this frame.
+    fn reclaim_cold_alias(&self, going: u64) -> u64 {
         let mode = cold_mode();
         if mode == ColdMode::Off {
             return 0;
@@ -2554,15 +2611,18 @@ impl Textures {
                 return 0;
             }
         }
-        self.reclaim_cold_with(mode == ColdMode::Always, tight_card, pressure, short)
+        self.reclaim_cold_with(mode == ColdMode::Always, tight_card, pressure, short, going)
     }
 
-    fn reclaim_cold_with(&self, force: bool, tight_card: bool, pressure: Pressure, short: bool) -> u64 {
-        let batch_limit = if force || short { COLD_BATCH_TARGETS_URGENT } else { COLD_BATCH_TARGETS };
-        let (cap_bytes, mut excess) = if force || short {
-            (128 << 20, u64::MAX)
-        } else if pressure == Pressure::Tight {
-            (64 << 20, u64::MAX)
+    fn reclaim_cold_with(&self, force: bool, tight_card: bool, pressure: Pressure, short: bool, going: u64) -> u64 {
+        let batch = if force || short { COLD_BATCH_TARGETS_URGENT } else { COLD_BATCH_TARGETS };
+        // (Only a refusal is a reason to take all a sweep may: that memory counts as short says by how much.)
+        let refused = short && card::refused();
+        let sweep = if force || refused {
+            Sweep { cap_bytes: 128 << 20, excess: u64::MAX, batch, last_resort: refused }
+        } else if short || pressure == Pressure::Tight {
+            let excess = self.shortfall_now().saturating_sub(going);
+            Sweep { cap_bytes: 64 << 20, excess, batch, last_resort: true }
         } else {
             let dedicated = card::get().map_or(0, |c| c.memory);
             let [used, room] = {
@@ -2572,11 +2632,21 @@ impl Textures {
             let (_, target) = super::pressure::target_for(room, dedicated);
             let high_water = target.saturating_mul(if tight_card { 88 } else { 90 }) / 100;
             let over = used >= target;
-            (if over { 64 << 20 } else { 32 << 20 }, used.saturating_sub(high_water).max(COLD_MIN_BYTES))
+            let excess = used.saturating_sub(high_water).max(COLD_MIN_BYTES).saturating_sub(going);
+            Sweep { cap_bytes: if over { 64 << 20 } else { 32 << 20 }, excess, batch, last_resort: false }
         };
+        self.sweep_cold(tight_card, pressure, sweep)
+    }
+
+    /// Cold targets go, the largest first; the pinned ones, if the sweep may take them at all, only after every other one.
+    fn sweep_cold(&self, tight_card: bool, pressure: Pressure, sweep: Sweep) -> u64 {
+        let Sweep { cap_bytes, mut excess, batch: batch_limit, last_resort } = sweep;
+        if excess == 0 {
+            return 0;
+        }
         let now_play = self.play_frame.load(Relaxed);
         let base_rest = cold_base_rest(tight_card, pressure);
-        let mut candidates: Vec<(usize, Arc<Tex>, u64, u64)> = Vec::new();
+        let mut candidates: Vec<(usize, Arc<Tex>, u64, u64, bool)> = Vec::new();
         for shard in &self.live.shards {
             let by_object = shard.0.read().unwrap_or_else(|e| e.into_inner());
             let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
@@ -2590,20 +2660,20 @@ impl Textures {
                     return None;
                 }
                 let m = meta.get(&object).copied().unwrap_or_default();
-                if m.pinned && !short {
+                if m.pinned && !last_resort {
                     return None;
                 }
-                let rest_needed = base_rest << m.returns.min(3);
+                let rest_needed = base_rest << m.returns.min(COLD_DOUBLED);
                 let touched = self.last_touched(t);
-                (now_play.saturating_sub(touched) >= rest_needed).then_some((object, t.clone(), bytes, now_play.saturating_sub(rest_needed)))
+                (now_play.saturating_sub(touched) >= rest_needed).then_some((object, t.clone(), bytes, now_play.saturating_sub(rest_needed), m.pinned))
             }));
         }
         if candidates.is_empty() {
             return 0;
         }
-        candidates.sort_unstable_by_key(|c| (std::cmp::Reverse(c.2), c.0));
+        candidates.sort_unstable_by_key(|c| (c.4, std::cmp::Reverse(c.2), c.0));
         let (mut freed, mut count) = (0u64, 0usize);
-        for (object, candidate, bytes, max_touched) in candidates {
+        for (object, candidate, bytes, max_touched, _) in candidates {
             if freed >= cap_bytes || excess == 0 || count >= batch_limit {
                 break;
             }
@@ -2758,12 +2828,14 @@ impl Textures {
         if !idle.is_empty() && let Some(drops) = &self.drops {
             drops.hand(Release::Twins(idle));
         }
-        self.trim(now, limit::pressure());
+        let pressure = limit::pressure();
+        let shortfall = if pressure == Pressure::Tight && now.is_multiple_of(LOOKS) { self.shortfall_now() } else { 0 };
+        let went = self.trim(now, pressure, shortfall);
         if now % REST_LOOK == 0 {
             self.rest(now);
         }
         if in_world && now.is_multiple_of(COLD_LOOK) {
-            self.reclaim_cold_alias();
+            self.reclaim_cold_alias(went);
         }
     }
 
@@ -2894,6 +2966,11 @@ mod tests {
     use std::sync::mpsc::{Sender, channel};
     use std::thread::{ThreadId, current};
     use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+
+    thread_local! {
+        /// How often this thread has raised a target's residency priority.
+        pub(super) static KEPT_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     thread_local! {
         /// What another thread does while a texture is made and not known yet ([`Textures::of`]).
@@ -4029,7 +4106,7 @@ mod tests {
             let said = || std::mem::take(&mut *told.lock().unwrap());
             let at = |frame: u64, pressure| {
                 all.frame.store(frame, Relaxed);
-                all.trim(frame, pressure);
+                all.trim(frame, pressure, u64::MAX);
             };
             let [a, b] = [1, 2].map(|o| all.of(o, &DEEP).unwrap());
             let own = a.bytes();
@@ -4181,7 +4258,7 @@ mod tests {
             assert!(all.line().contains(&format!("{} given up are held yet with", u32::from(evict))), "{}", all.line());
             // Not for long yet; and as long as there is memory they may keep it.
             all.starve(1);
-            all.trim(100 * LOOKS, Pressure::Normal);
+            all.trim(100 * LOOKS, Pressure::Normal, u64::MAX);
             assert!(asked.lock().unwrap().is_empty());
             all.starve(HELD);
             all.starve(HELD);
@@ -4236,6 +4313,76 @@ mod tests {
         assert_eq!(cold_base_rest(true, Pressure::Tight), COLD_REST_TIGHT_PRESSURE);
         assert_eq!(cold_base_rest(false, Pressure::Normal), COLD_REST_ROOMY);
         assert_eq!(cold_base_rest(false, Pressure::Tight), COLD_REST_ROOMY_PRESSURE);
+    }
+
+    /// A target of 4 MiB of the console's alias pool.
+    fn pooled(all: &Textures, object: usize) -> Arc<Tex> {
+        all.mark_alias_object_for_test(object);
+        all.of(object, &words(3, 1024, 1024, 1, 1, 28, 1, TARGET)).unwrap()
+    }
+
+    fn wanting(excess: u64, last_resort: bool) -> Sweep {
+        Sweep { cap_bytes: 64 << 20, excess, batch: COLD_BATCH_TARGETS_URGENT, last_resort }
+    }
+
+    #[test]
+    fn a_small_shortfall_does_not_evict_every_cold_target() {
+        let Some(gpu) = Gpu::get() else { return };
+        if cold_mode() == ColdMode::Off {
+            return;
+        }
+        let all = Textures::new(&gpu.device).unwrap();
+        for object in 1..=4 {
+            pooled(&all, object);
+        }
+        all.advance_play_frame(COLD_REST_ROOMY);
+        let sweep = |excess| all.sweep_cold(false, Pressure::Tight, wanting(excess, true));
+        assert_eq!(sweep(0), 0);
+        sweep(1 << 20);
+        assert_eq!(all.counts.cold_evicted.load(Relaxed), 1);
+        sweep(u64::MAX);
+        assert_eq!(all.counts.cold_evicted.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn a_target_that_came_back_rests_longer_and_goes_last() {
+        let Some(gpu) = Gpu::get() else { return };
+        if cold_mode() == ColdMode::Off {
+            return;
+        }
+        let all = Textures::new(&gpu.device).unwrap();
+        let sweep = |excess, last_resort| all.sweep_cold(false, Pressure::Normal, wanting(excess, last_resort));
+        pooled(&all, 1);
+        all.advance_play_frame(COLD_REST_ROOMY);
+        assert!(sweep(1, false) > 0);
+        // Back at once: pinned.
+        let returned = pooled(&all, 1).id;
+        assert_eq!(all.counts.cold_pinned.load(Relaxed), 1);
+        all.advance_play_frame(2 * COLD_REST_ROOMY - 1);
+        assert_eq!(sweep(u64::MAX, true), 0, "not before twice the rest");
+        let other = pooled(&all, 2).id;
+        all.advance_play_frame(2 * COLD_REST_ROOMY);
+        // What never came back covers the shortfall by itself.
+        assert!(sweep(1, true) > 0);
+        assert!(all.still(1, returned) && !all.still(2, other));
+        assert_eq!(sweep(1, false), 0);
+        assert!(sweep(1, true) > 0 && !all.still(1, returned));
+    }
+
+    #[test]
+    fn large_targets_and_depth_textures_are_raised() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).unwrap();
+        let raised = |object, width, flags, format| {
+            let before = KEPT_TARGETS.get();
+            all.of(object, &words(3, width, width, 1, 1, format, 1, flags)).unwrap();
+            KEPT_TARGETS.get() - before
+        };
+        let on = u32::from(crate::render::dlss_inputs::says("LARP_PC_RT_RESIDENCY_PRIORITY"));
+        assert_eq!(raised(1, 2048, TARGET, 28), on);
+        assert_eq!(raised(2, 2048, DEPTH, 40), on);
+        assert_eq!(raised(3, 64, TARGET, 28), 0);
+        assert_eq!(raised(4, 2048, UNORDERED, 28), 0);
     }
 
     fn cases_first() -> [u32; 14] {

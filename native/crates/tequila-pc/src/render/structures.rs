@@ -1171,7 +1171,10 @@ impl Recorder {
         }
         let same = before == Some(is);
         let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
-        all.set_update_scratch(job.to, update_scratch);
+        // (One that came from there is there already.)
+        if cached_scratch == 0 {
+            all.set_update_scratch(job.to, update_scratch);
+        }
         // A structure that may be brought up to date keeps its unpacked indices: they do not change between refits.
         let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
         if !top && (!again || !use_ib_cache) {

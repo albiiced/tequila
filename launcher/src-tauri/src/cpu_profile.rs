@@ -12,8 +12,11 @@ use serde::Serialize;
 /// Rule: more than 5 workers needs Async Compute Off (1 + workers x 2 must fit
 /// in the title's 12 context slots, see `config::review_workers`).
 pub const PROFILES: &[Profile] = &[
-    Profile { id: "x3d", label: "AMD X3D", workers: 8, async_compute: false },
-    // On fewer than [`HYBRID_EIGHT_THREADS`] threads: the Safe pair ([`Profile::on`]).
+    // The engine's Auto: it picks 8 or 5 from the processors it keeps the game
+    // on, which on a dual-CCD X3D are fewer than the CPU has.
+    // On fewer than [`EIGHT_WORKER_THREADS`] threads: the Safe pair ([`Profile::on`]).
+    Profile { id: "x3d", label: "AMD X3D", workers: 0, async_compute: false },
+    // On fewer than [`EIGHT_WORKER_THREADS`] threads: the Safe pair ([`Profile::on`]).
     // Measured in a busy city street, same build and save, on an i5-14600KF
     // (20 threads): 31.5 and 31.8 base FPS with 5 workers and Async Compute On,
     // 36.4 twice with 8 and Off; the graphics card waited for work 26 % of a
@@ -24,9 +27,9 @@ pub const PROFILES: &[Profile] = &[
 
 const SAFE: Profile = Profile { id: "safe", label: "Safe", workers: 5, async_compute: true };
 
-/// The threads from which a hybrid CPU gets 8 workers: the engine's own limit
+/// The threads from which a CPU can get 8 workers: the engine's own limit
 /// for them (`default_workers` in `apps/larp/src/subrender.rs`).
-pub const HYBRID_EIGHT_THREADS: usize = 16;
+pub const EIGHT_WORKER_THREADS: usize = 16;
 
 /// The profile 0.4.3 to 0.5.2 had for hybrids of 24 threads and more. Its
 /// values are what `hybrid` gives those CPUs now, so a saved one becomes it.
@@ -57,10 +60,10 @@ impl Profile {
         Values { workers: self.workers, async_compute: self.async_compute }
     }
 
-    /// The profile with the values it has on `cpu`: a hybrid with too few
-    /// threads to feed 8 workers keeps the game's own 5.
+    /// The profile with the values it has on `cpu`: a hybrid or X3D with too
+    /// few threads to feed 8 workers keeps the game's own 5.
     fn on(self, cpu: &CpuInfo) -> Self {
-        if self.id == "hybrid" && cpu.logical_cores < HYBRID_EIGHT_THREADS {
+        if matches!(self.id, "hybrid" | "x3d") && cpu.logical_cores < EIGHT_WORKER_THREADS {
             return Self { workers: SAFE.workers, async_compute: SAFE.async_compute, ..self };
         }
         self
@@ -265,7 +268,7 @@ mod tests {
 
     #[test]
     fn provisional_values() {
-        assert_eq!(resolve("x3d", &CpuInfo::default()), Some(Values { workers: 8, async_compute: false }));
+        assert_eq!(resolve("x3d", &CpuInfo::default()), Some(Values { workers: 5, async_compute: true }));
         assert_eq!(resolve("hybrid", &CpuInfo::default()), Some(Values { workers: 5, async_compute: true }));
         assert_eq!(resolve("safe", &CpuInfo::default()), Some(Values { workers: 5, async_compute: true }));
         assert_eq!(resolve("custom", &CpuInfo::default()), None);
@@ -283,7 +286,7 @@ mod tests {
 
         let x3d = cpu("AMD Ryzen 7 7800X3D 8-Core Processor", Some(false), 16);
         assert_eq!(auto_choice(&x3d).profile, Some("x3d"));
-        assert_eq!(resolve("auto", &x3d), Some(Values { workers: 8, async_compute: false }));
+        assert_eq!(resolve("auto", &x3d), Some(Values { workers: 0, async_compute: false }));
 
         let plain = cpu("AMD Ryzen 7 5800X 8-Core Processor", Some(false), 16);
         assert_eq!(auto_choice(&plain).profile, None);
@@ -311,7 +314,23 @@ mod tests {
         }
         assert_eq!(auto_choice(&cpu("AMD X3D", Some(true), 32)).profile, Some("x3d"));
         assert_eq!(resolve("safe", &cpu("Intel P+E", Some(true), 32)), Some(five));
-        assert_eq!(resolve("x3d", &cpu("AMD X3D", Some(false), 12)), Some(eight));
+    }
+
+    #[test]
+    fn an_x3d_leaves_the_worker_count_to_the_engine_from_16_threads() {
+        let auto = Values { workers: 0, async_compute: false };
+        let five = Values { workers: 5, async_compute: true };
+        // 8 and 12: 7800X3D with SMT off, six-core parts. 24: 7900X3D. 32: 7950X3D.
+        for (threads, want) in [(8, five), (12, five), (15, five), (16, auto), (24, auto), (32, auto)] {
+            let info = cpu("AMD X3D", Some(false), threads);
+            let choice = auto_choice(&info);
+            assert_eq!((choice.profile, choice.values), (Some("x3d"), want), "{threads}");
+            assert_eq!(resolve("x3d", &info), Some(want), "{threads}");
+            let shown = profiles(&info).into_iter().find(|p| p.id == "x3d").unwrap();
+            assert_eq!(shown.values(), want, "{threads}");
+        }
+        let reason = auto_choice(&cpu("AMD X3D", Some(false), 16)).reason;
+        assert!(reason.contains("Auto Subrender Workers, Async Compute Off"), "{reason}");
     }
 
     #[test]

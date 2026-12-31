@@ -22,7 +22,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
@@ -69,6 +69,12 @@ const NOTHING: u64 = 1 << 20;
 const NONE: u32 = u32::MAX;
 const PADDED_CONSTANTS: &str = "constants that are read past their end";
 const EXAMPLES: u64 = 6;
+/// Looks at a pipeline object the engine is making that only yield, before the thread sleeps between them.
+const PIPELINE_YIELDS: u32 = 16;
+const PIPELINE_NAP: Duration = Duration::from_micros(100);
+/// A wait longer than this is said, at most once in [`PIPELINE_SAID_EVERY`].
+const PIPELINE_SLOW: Duration = Duration::from_millis(5);
+const PIPELINE_SAID_EVERY: Duration = Duration::from_secs(5);
 /// The recorder's own fixed reasons for [`Renderer::why`]: counted without the lock of the others. (One that is not here is counted under it.)
 const FIXED_WHYS: [&str; 16] = [
     PADDED_CONSTANTS,
@@ -3099,9 +3105,7 @@ impl Recorder {
             }
             if ctx!(self, at::PIPELINE_WAIT, u8) == 1 {
                 // The engine waits here for its own thread that makes the object.
-                while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
-                    std::thread::yield_now();
-                }
+                wait_while(|| get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0);
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
             let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
@@ -4503,6 +4507,42 @@ impl Recorder {
     }
 }
 
+/// Waits while `pending`: yields first, as most waits are short, then sleeps between looks.
+fn wait_while(mut pending: impl FnMut() -> bool) {
+    for _ in 0..PIPELINE_YIELDS {
+        if !pending() {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    let began = Instant::now();
+    let mut said = false;
+    while pending() {
+        std::thread::sleep(PIPELINE_NAP);
+        if !said && began.elapsed() > PIPELINE_SLOW {
+            said = true;
+            say_slow_wait();
+        }
+    }
+}
+
+#[cold]
+fn say_slow_wait() {
+    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = FIRST.get_or_init(Instant::now).elapsed();
+    if due(&NEXT, now) {
+        tracing::warn!("PC renderer: waiting over {} ms for the engine to make a pipeline object", PIPELINE_SLOW.as_millis());
+    }
+}
+
+/// Whether it may be said at `now`; if so, not again for [`PIPELINE_SAID_EVERY`]. `next`: the millisecond from which it may.
+fn due(next: &AtomicU64, now: Duration) -> bool {
+    let now = now.as_millis() as u64;
+    let from = next.load(Relaxed);
+    now >= from && next.compare_exchange(from, now + PIPELINE_SAID_EVERY.as_millis() as u64, Relaxed, Relaxed).is_ok()
+}
+
 /// slow::begins is an inline flag check. Keep timing and diagnostic formatting
 /// out of both hot loops when the driver isn't being timed.
 #[cold]
@@ -4613,6 +4653,45 @@ fn short_run_keys_distinguish_order_length_and_null_descriptors() {
     }
     assert_eq!(inline_run(&[NULL; 13]), None);
     assert_eq!(inline_run(&[0; 64]), None);
+}
+
+#[cfg(test)]
+mod pipeline_wait_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_looks_until_the_object_is_made() {
+        for looks in [1, 2, PIPELINE_YIELDS, PIPELINE_YIELDS + 1, PIPELINE_YIELDS + 3] {
+            let mut seen = 0;
+            wait_while(|| {
+                seen += 1;
+                seen < looks
+            });
+            assert_eq!(seen, looks);
+        }
+    }
+
+    #[test]
+    fn a_wait_sleeps_after_its_yields() {
+        let mut seen = 0;
+        let began = Instant::now();
+        wait_while(|| {
+            seen += 1;
+            seen <= PIPELINE_YIELDS + 5
+        });
+        assert!(began.elapsed() >= PIPELINE_NAP * 5);
+    }
+
+    #[test]
+    fn slow_waits_are_not_said_again_at_once() {
+        let next = AtomicU64::new(0);
+        let every = PIPELINE_SAID_EVERY;
+        assert!(due(&next, Duration::ZERO));
+        assert!(!due(&next, Duration::from_millis(1)));
+        assert!(!due(&next, every - Duration::from_millis(1)));
+        assert!(due(&next, every));
+        assert!(!due(&next, every));
+    }
 }
 
 #[cfg(test)]

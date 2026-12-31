@@ -98,15 +98,20 @@ fn fog_is_evened_out_behind_the_step_that_makes_it() {
     assert_eq!(step.d.count(|c| &c.lists), 1, "off keeps both dispatches in the engine list");
     assert!((0..8).all(|x| (red(original[x].0) - if x % 4 == 1 { 4.0 } else { 1.0 }).abs() < 0.01), "{original:x?}");
 
+    let extra = if step.d.rec.raw_inline { 0 } else { 2 };
     assert!(at_once::set("fog_filter", "1"));
     let row = step.row(0);
-    assert_eq!(step.d.count(|c| &c.lists), 4, "the filter runs in its own list between the two dispatches");
+    assert_eq!(
+        step.d.count(|c| &c.lists),
+        2 + extra,
+        "the filter stays in the open list when raw_inline is on, or runs in its own list otherwise"
+    );
     let other = step.row(1);
     assert!(at_once::set("fog_filter", "0"));
     assert!((2..6).all(|x| (red(row[x].0) - 1.75).abs() < 0.01 && (row[x].1 - 0.625).abs() < 0.002), "{row:x?}");
     assert_eq!(other, original, "the earlier tile pass must stay untouched");
     assert_eq!(step.row(0), original, "switching off restores the engine's output");
-    assert_eq!(step.d.count(|c| &c.lists), 6, "no extra lists for the earlier pass or after switching off");
+    assert_eq!(step.d.count(|c| &c.lists), 4 + extra, "no extra lists for the earlier pass or after switching off");
     assert_eq!(step.d.count(|c| &c.dispatches), 8);
     assert_eq!(step.d.count(|c| &c.left_out), 0);
     clean(&step.d.gpu);

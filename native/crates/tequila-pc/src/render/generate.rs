@@ -760,6 +760,16 @@ impl Usual {
     }
 }
 
+/// The distance between a frame's pictures where the card had the first one too late for the usual steps: `others` follow it, `took` after the
+/// present, `delay` what it takes counting how long it took lately. They share what is left of the frame, and stay apart from each other as long
+/// as any of it is left: two due at once would leave one out.
+fn closer(every: Duration, others: u32, took: Duration, delay: Duration) -> Duration {
+    let others = others.max(1);
+    let spare = (every / (others + 1) / 4).min(Duration::from_millis(1));
+    let least = (every.saturating_sub(took) / (others + 1)).min(spare);
+    (every.saturating_sub(spare + delay) / others).max(least)
+}
+
 /// The pictures of a frame that wait for their time. The first generated one is shown a step after the last picture before it, or at once if that is
 /// past; the others and the engine's own follow at even steps.
 ///
@@ -835,8 +845,9 @@ impl Pace {
     /// The card has come to `done`: as soon as the first is made, the others are put off by so long. False: it has to be asked again.
     ///
     /// The engine's own has to be out before its next frame, which leaves a step for that. A card that takes longer (at 4x a quarter of a frame is
-    /// enough) gets the others closer together, in what is left of the frame. Handed over at their old times they would all have waited behind the
-    /// first and come at once with it: 3x and 4x that look like 2x.
+    /// enough) gets the others closer together, in what is left of the frame ([`closer`]). Handed over at their old times they would all have waited
+    /// behind the first and come at once with it: 3x and 4x that look like 2x. The distance of a late group goes by how late the card was lately
+    /// too, so that it does not widen again with each frame that is a little less late.
     pub(super) fn begins(&mut self, done: u64, now: Instant) -> bool {
         let Some((n, since)) = self.first else { return true };
         // (The engine's own stays ahead of its next frame, unless that waits its turn.)
@@ -854,8 +865,8 @@ impl Pace {
         if took <= most {
             self.waiting.iter_mut().for_each(|(at, _)| *at += took);
         } else {
-            let closer = self.every.saturating_sub(spare + took) / others.max(1);
-            self.waiting.iter_mut().zip(1..).for_each(|((at, _), k)| *at = now + closer * k);
+            let apart = closer(self.every, others, took, took.max(self.late));
+            self.waiting.iter_mut().zip(1..).for_each(|((at, _), k)| *at = now + apart * k);
         }
         self.late = (self.late * 3 + took.min(last)) / 4;
         self.first = None;
@@ -888,3 +899,48 @@ impl Pace {
 #[cfg(test)]
 #[path = "generate_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn pace(late: Duration, patient: bool) -> (Pace, Instant) {
+        let now = Instant::now();
+        let mut pace = Pace { every: 28 * MS, late, patient, ..Pace::default() };
+        pace.plan(now, 3, 1);
+        (pace, now)
+    }
+
+    fn after(pace: &Pace, from: Instant) -> Vec<Duration> {
+        pace.waiting.iter().map(|&(at, _)| at - from).collect()
+    }
+
+    #[test]
+    fn a_late_group_is_evenly_apart_and_inside_its_frame() {
+        assert_eq!(closer(28 * MS, 3, 12 * MS, 12 * MS), 5 * MS);
+        assert_eq!(closer(28 * MS, 3, 12 * MS, 18 * MS), 3 * MS);
+        // Almost nothing is left: still apart, and before the next frame.
+        let apart = closer(28 * MS, 3, 27 * MS, 27 * MS);
+        assert!(!apart.is_zero() && 27 * MS + apart * 3 < 28 * MS, "{apart:?}");
+        assert_eq!(closer(28 * MS, 3, 30 * MS, 30 * MS), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_distance_goes_by_how_late_the_card_was_lately() {
+        let (mut pace, now) = pace(18 * MS, false);
+        assert!(pace.begins(1, now + 12 * MS));
+        assert_eq!(after(&pace, now + 12 * MS), [3 * MS, 6 * MS, 9 * MS]);
+        assert_eq!(pace.late, 16 * MS + MS / 2);
+    }
+
+    #[test]
+    fn a_card_on_time_or_a_picture_that_may_wait_keeps_the_steps() {
+        for (late, patient, took) in [(Duration::ZERO, false, 2), (18 * MS, false, 2), (18 * MS, true, 12), (Duration::ZERO, true, 26)] {
+            let (mut pace, now) = pace(late, patient);
+            assert!(pace.begins(1, now + took * MS));
+            assert_eq!(after(&pace, now + took * MS), [7 * MS, 14 * MS, 21 * MS], "{late:?} {patient} {took}");
+        }
+    }
+}

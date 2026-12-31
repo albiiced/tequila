@@ -3690,6 +3690,102 @@ button.fact-item:hover {
   font-size: 12.5px;
 }
 
+.flicker-picker,
+.flicker-hint {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.flicker-hint {
+  color: var(--text-2);
+}
+
+.flicker-picker summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.flicker-picker summary .chevron {
+  display: inline-flex;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  transform: rotate(-90deg);
+}
+
+.flicker-picker[open] summary .chevron {
+  transform: none;
+}
+
+.flicker-chosen {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.flicker-names {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flicker-picker-body {
+  max-height: min(30vh, 300px);
+  overflow: auto;
+  padding-top: 8px;
+}
+
+.flicker-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 8px;
+}
+
+.flicker-presets [aria-pressed="true"] {
+  border-color: currentColor;
+}
+
+.flicker-length {
+  align-items: center;
+  color: var(--text-2);
+}
+
+.flicker-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 4px 16px;
+}
+
+.flicker-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.flicker-tag {
+  padding: 0 6px;
+  border: 1px solid var(--text-2);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.flicker-duration {
+  margin-left: auto;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
 .flicker-result {
   max-height: min(34vh, 380px);
   overflow: auto;

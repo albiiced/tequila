@@ -560,6 +560,7 @@ impl Scene {
         if theirs && let Some(report) = &mut self.report {
             report.taken_over();
         }
+        self.hold.set_may_clear(!matches!(self.doing, Doing::Go(_)));
         let held = self.hold.tick(world);
         let mut end = held.map_or_else(|why| Some(End::Lost(why)), |()| self.step(frame, world));
         if let Some(End::Lost(why)) = &end

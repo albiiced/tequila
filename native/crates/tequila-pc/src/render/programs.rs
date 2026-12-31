@@ -368,7 +368,9 @@ impl Programs {
     /// The pipeline of a draw with the title's own programs where the usual ones are ours, if it is there now ([`super::recorder::prove`]).
     pub(super) fn titles(&self, p: &Program) -> Option<Arc<Made>> {
         let made = self.pipelines.get(&Pipeline { form: super::pack::TITLES, ..p.of.clone() }, false);
-        if let Some(why) = made.failed() {
+        if let Some(why) = made.failed()
+            && made.first_report()
+        {
             self.say(why);
         }
         self.pipelines.want(&made).then_some(made)

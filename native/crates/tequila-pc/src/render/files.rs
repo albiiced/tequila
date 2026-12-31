@@ -2149,6 +2149,12 @@ fn joined(slices: BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
     if all.len() == 1 { all.remove(0) } else { all.concat() }
 }
 
+/// Texture reads begun and loaded textures taken since the start: it stops going up once a place has streamed in. Two relaxed loads, no lock.
+/// `None` while the streaming is not answered here.
+pub(crate) fn streamed() -> Option<u64> {
+    super::handles::files().map(|f| f.counts.reads.load(Relaxed) + f.counts.loaded.load(Relaxed))
+}
+
 /// A level's rows, slice after slice, as the title's readers get them.
 fn picture(l: &Layout, level: u32, bytes: Vec<u8>) -> CpuImage {
     let r = Rows::of(l, level, 1);

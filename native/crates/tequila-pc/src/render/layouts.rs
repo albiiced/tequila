@@ -1200,9 +1200,13 @@ impl Tracker {
     /// an intervening user on another queue without a preceding graphics
     /// signal (which ends the chain). Never carry pending handovers or
     /// shared/read-only depth across this ExecuteCommandLists boundary.
+    /// A texture with twins, or one the title's processor reads in place,
+    /// may be carried only while all of it is at home: then its texels are
+    /// in the texture itself and nothing is left to hand back.
     pub(super) fn can_wait(&self) -> bool {
         self.pending.changes.is_empty() && self.behind.is_empty() && self.states.values().all(|s| {
-            s.twins.is_none() && s.tex.in_place.is_none() && !s.now.contains(&Layout::DepthRead)
+            let held = s.twins.is_some() || s.tex.in_place.is_some();
+            !(held && s.now.iter().any(|&l| l != Layout::Home)) && !s.now.contains(&Layout::DepthRead)
         })
     }
 
@@ -2620,6 +2624,50 @@ mod tests {
         assert!((0..4).all(|i| t.layout(&colour, i) == Layout::Home));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn a_wait_carries_twinned_and_in_place_textures_only_at_home() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let depth = texture(&textures, 1, 1, 53, DEPTH | UNORDERED);
+        let memory = vec![0u64; 4096];
+        let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 28, 1, 0, 0x100, TARGET, 0];
+        let object = crate::render::resources::tests::plain(shape, memory.as_ptr() as u64);
+        let read = textures.of(object, &shape).expect("a texture");
+        assert!(read.in_place.is_some());
+        let target = [Bound { tex: read.clone(), range: Range::whole(&read), layout: Layout::Target }];
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        // SAFETY: a buffer of ours that outlives the run.
+        let write = |l: &ID3D12GraphicsCommandList7| unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 }, None) };
+        let mut t = Tracker::recording(false);
+        t.enter(true);
+        gpu.run(|l| {
+            write(l);
+            t.state(&depth, Range::whole(&depth), true, true);
+            assert!(!t.can_wait(), "a handover is pending");
+            t.emit(l);
+            assert!(t.states[&depth.id].twins.is_some());
+            assert!(!t.can_wait(), "the twin has the texels");
+            t.state(&depth, Range::whole(&depth), false, true);
+            assert!(!t.can_wait(), "the way back is pending");
+            t.emit(l);
+            assert!(t.can_wait(), "a texture with twins at home");
+
+            t.bind(&target);
+            t.emit(l);
+            assert!(!t.can_wait(), "read in place and drawn into");
+            t.unbind();
+            t.emit(l);
+            assert!(t.can_wait(), "read in place and at home");
+        });
+        t.carry();
+        assert_eq!(t.written().iter().map(|t| t.id).collect::<Vec<_>>(), [read.id]);
+        gpu.run(|l| {
+            write(l);
+            t.split().finish(l);
+        });
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// The card has no depth texture that shaders write: the texels go to another one, and come back when something else is next.

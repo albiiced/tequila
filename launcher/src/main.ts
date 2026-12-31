@@ -22,6 +22,7 @@ import { settleMultiplier, xemfgActive } from './xemfg-multiplier'
 import { MAX_PERCENT, MIN_PERCENT, RENDER_SCALE_PRESETS, customScale, drawnSize, modeOfPercent, percentOfMode, scaleOfMode } from './render-scale'
 import { playSignatureSplash } from './splash'
 import { measureFigures, runTime, runTotals, shownRun, statusPill, type FlickerRun, type FlickerStop } from './flicker-summary'
+import { LENGTH_SCALES, minutes, presetOf, runnableScenes, scaledSeconds, SCENE_PRESETS, storedScale, storedScenes, toggledScenes, type FlickerScene } from './flicker-scenes'
 import {
   advancedEngineFields,
   advancedGroup,
@@ -309,6 +310,12 @@ let flickerRuns: FlickerRun[] = []
 let flickerChosen: string | null | undefined
 /** A scene file of the player's own for the flicker test; null: the built-in one. */
 let flickerScene: string | null = null
+const FLICKER_SCENES_KEY = 'tequila.benchmarkScenes'
+/** The scenes Benchmark v2 can run, and the ids of those chosen. */
+let flickerScenes: FlickerScene[] = []
+let flickerSelected = storedScenes(localStorage.getItem(FLICKER_SCENES_KEY))
+const FLICKER_LENGTH_KEY = 'tequila.benchmarkLength'
+let flickerLength = storedScale(localStorage.getItem(FLICKER_LENGTH_KEY))
 /** Where the native engine would find MFGUnlocker.dll. Not looked for while the classic one is chosen. */
 let mfgStatus: MfgStatus | undefined
 let mfgRequest = 0
@@ -4654,8 +4661,13 @@ function renderFlickerTest(): string {
         <div class="benchmark-bar">
           <div class="flicker-about">
             <strong>Benchmark v2</strong>
-            <span class="flicker-note">Fixed-camera lighting and flicker check at sunny noon, apart from the benchmark. Runs on a copy of your save and reads summary.json for each stop.</span>
+            <span class="flicker-note">Camera scenes for lighting, flicker and frame times, apart from the benchmark. Runs on a copy of your save and reads summary.json for each stop.</span>
           </div>
+          <details class="flicker-picker" id="flicker-picker"${el<HTMLDetailsElement>('flicker-picker')?.open ? ' open' : ''}>
+            <summary><span class="chevron">${icons.chevron}</span><strong>Scenes</strong><span class="flicker-chosen" id="flicker-chosen" data-no-i18n></span></summary>
+            <div class="flicker-picker-body" id="flicker-picker-body" data-no-i18n></div>
+          </details>
+          <div class="flicker-hint" id="flicker-hint" role="status" hidden>Select at least one scene to run Benchmark v2.</div>
           <div class="console-actions">
             <button type="button" class="btn sm primary" id="start-flicker-test" data-action="start-flicker-test">Run Benchmark v2</button>
             <button type="button" class="btn sm" data-action="pick-flicker-scene">Custom scene file</button>
@@ -4706,7 +4718,7 @@ function flickerRunHtml(run: FlickerRun, shown: boolean): string {
   </button>`
   if (!shown) return `<div class="flicker-run">${row}</div>`
   const meta = [
-    run.benchmark ?? '',
+    run.scenes?.length ? run.scenes.map(flickerSceneName).join(', ') : (run.benchmark ?? ''),
     totals.frames ? t('Measured {0} frames in {1} s', totals.frames, (totals.durationMs / 1000).toFixed(1)) : '',
   ].filter(Boolean)
   const error = run.outcome === 'missing' ? t('No readable summary.json') : run.error
@@ -4731,12 +4743,71 @@ function flickerHistoryHtml(): string {
   return `${scene}${html(newest)}${older.length ? `<div class="flicker-heading">${esc(t('Previous runs'))}</div>${older.map(html).join('')}` : ''}`
 }
 
-/** What each result element was last filled with: it is not filled again with the same. */
+function flickerSceneName(id: string): string {
+  const scene = flickerScenes.find(s => s.id === id)
+  return scene ? (scene.custom ? scene.name : t(scene.name)) : id
+}
+
+function flickerChosenHtml(ids: string[]): string {
+  if (flickerScene) return esc(t('Custom scene file'))
+  const chosen = flickerScenes.filter(scene => ids.includes(scene.id))
+  if (!chosen.length) return ids.map(esc).join(', ')
+  const names = chosen.map(scene => flickerSceneName(scene.id)).join(', ')
+  const tags = [...new Set(chosen.map(scene => scene.tag))].map(tag => `<span class="flicker-tag">${esc(tag)}</span>`).join('')
+  const total = chosen.reduce((sum, scene) => sum + scaledSeconds(scene, flickerLength), 0)
+  return `<span class="flicker-names" title="${esc(names)}">${esc(names)}</span>${tags}${flickerLength === 1 ? '' : `<span>${flickerLength}&times;</span>`}<span>${esc(t('about {0} min', minutes(total)))}</span>`
+}
+
+function flickerPickerHtml(ids: string[]): string {
+  const preset = presetOf(flickerSelected)
+  const locked = flickerScene ? ' disabled' : ''
+  const presets = SCENE_PRESETS.map(p => `<button type="button" class="btn sm" data-action="flicker-preset" data-suite="${p.id}" aria-pressed="${p.id === preset}"${locked}>${esc(t(p.label))}</button>`).join('')
+  const rows = flickerScenes.map(scene => `<label class="flicker-option" title="${esc(scene.error ?? (scene.custom ? scene.description : t(scene.description)))}">
+    <input type="checkbox" data-flicker-scene="${esc(scene.id)}"${ids.includes(scene.id) ? ' checked' : ''}${scene.error ? ' disabled' : locked}>
+    <span>${esc(flickerSceneName(scene.id))}</span>
+    <span class="flicker-tag">${esc(scene.tag)}</span>
+    <span class="flicker-duration">${esc(scene.error ? t('Invalid') : t('about {0} min', minutes(scaledSeconds(scene, flickerLength))))}</span>
+  </label>`).join('')
+  const lengths = LENGTH_SCALES.map(scale => `<button type="button" class="btn sm" data-action="flicker-length" data-scale="${scale}" aria-pressed="${scale === flickerLength}"${locked}>${scale}&times;</button>`).join('')
+  return `<div class="flicker-presets flicker-length" role="group" aria-label="${esc(t('Scene length'))}"><span>${esc(t('Scene length'))}</span>${lengths}</div><div class="flicker-presets">${presets}</div><div class="flicker-options">${rows}</div>`
+}
+
+function setFlickerSelected(ids: string[]): void {
+  flickerSelected = ids
+  localStorage.setItem(FLICKER_SCENES_KEY, JSON.stringify(ids))
+  updateFlickerTest()
+}
+
+/** What each element was last filled with: it is not filled again with the same. */
 const flickerDrawn = new WeakMap<HTMLElement, string>()
 
+/** The summary line and the list of the scene picker. A pressed preset or box keeps the keyboard. */
+function updateFlickerPicker(ids: string[]): void {
+  const fill = (id: string, html: string) => {
+    const element = el(id)
+    if (!element || flickerDrawn.get(element) === html) return
+    flickerDrawn.set(element, html)
+    const held = document.activeElement instanceof HTMLElement && element.contains(document.activeElement) ? document.activeElement.dataset : null
+    const focused = held ? { scene: held.flickerScene, suite: held.suite, scale: held.scale } : null
+    element.innerHTML = html
+    if (focused) {
+      Array.from(element.querySelectorAll<HTMLElement>('input, button'))
+        .find(e => e.dataset.flickerScene === focused.scene && e.dataset.suite === focused.suite && e.dataset.scale === focused.scale)
+        ?.focus({ preventScroll: true })
+    }
+  }
+  fill('flicker-chosen', flickerChosenHtml(ids))
+  fill('flicker-picker-body', flickerPickerHtml(ids))
+}
+
 function updateFlickerTest(): void {
+  const ids = runnableScenes(flickerScenes, flickerSelected)
+  const none = !flickerScene && !ids.length
   const start = el<HTMLButtonElement>('start-flicker-test')
-  if (start) start.disabled = !ready || isBusyProcess() || gameRuns() || runtimeBusy || updateInstalling
+  if (start) start.disabled = !ready || isBusyProcess() || gameRuns() || runtimeBusy || updateInstalling || none
+  const hint = el('flicker-hint')
+  if (hint) hint.hidden = !none
+  updateFlickerPicker(ids)
   const clear = el<HTMLButtonElement>('clear-flicker-scene')
   if (clear) clear.hidden = !flickerScene
   const result = el('flicker-result')
@@ -4758,7 +4829,11 @@ function updateFlickerTest(): void {
 }
 
 async function refreshFlickerTest(): Promise<void> {
-  const runs = await invoke<FlickerRun[]>('flicker_test_history').catch(() => [])
+  const [runs, scenes] = await Promise.all([
+    invoke<FlickerRun[]>('flicker_test_history').catch(() => []),
+    invoke<FlickerScene[]>('flicker_test_scenes', { dataDir: config.paths.dataDir || null }).catch(() => []),
+  ])
+  flickerScenes = scenes
   // A new run is the one to look at.
   if (runs[0]?.run !== flickerRuns[0]?.run) flickerChosen = undefined
   flickerRuns = runs
@@ -5314,7 +5389,12 @@ async function launchProcess(kind: ProcessKind, benchmark = false, flicker = fal
     settleXemfgMultiplier()
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
-    if (flicker) await invoke<void>('start_flicker_test', { config, scenePath: flickerScene })
+    if (flicker) await invoke<void>('start_flicker_test', {
+      config,
+      scenePath: flickerScene,
+      sceneIds: flickerScene ? null : runnableScenes(flickerScenes, flickerSelected),
+      lengthScale: flickerScene ? null : flickerLength,
+    })
     else await invoke<void>('start_process', { config, kind, changes: {}, benchmark })
   } catch (error) {
     telemetry.startedAt = null
@@ -6843,6 +6923,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (!gameRuns() && !updateInstalling) await launchProcess('play', false, true)
       break
     case 'pick-flicker-scene': await pickFlickerScene(); break
+    case 'flicker-preset': {
+      const preset = SCENE_PRESETS.find(p => p.id === triggerBtn?.dataset.suite)
+      if (preset) setFlickerSelected([...preset.scenes])
+      break
+    }
+    case 'flicker-length':
+      flickerLength = storedScale(triggerBtn?.dataset.scale ?? null)
+      localStorage.setItem(FLICKER_LENGTH_KEY, String(flickerLength))
+      updateFlickerTest()
+      break
     case 'clear-flicker-scene':
       flickerScene = null
       updateFlickerTest()
@@ -7513,6 +7603,10 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (marketPage.change(target)) return
+    if (target.dataset.flickerScene !== undefined) {
+      setFlickerSelected(toggledScenes(flickerSelected, target.dataset.flickerScene, (target as HTMLInputElement).checked))
+      return
+    }
     if (target.dataset.language !== undefined) {
       void setLanguage(target.value).then(() => {
         shareLanguage()

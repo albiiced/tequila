@@ -35,10 +35,10 @@ pub(super) trait World {
     fn collision_loaded(&self) -> bool {
         true
     }
-    /// Reads of texture memory not yet shown, counted since the start. Hustler
-    /// has no such count: the wait for a place to load then goes by collision
-    /// and the least wait alone.
-    fn unshown(&self) -> Option<u64> {
+    /// Texture reads and loads, counted since the start. `None` when the world
+    /// cannot say: the wait for a place to load then goes by collision and the
+    /// least wait alone.
+    fn streamed(&self) -> Option<u64> {
         None
     }
     /// The simulation's speed: 1 is normal, 0 stands it still.
@@ -154,6 +154,9 @@ impl World for Natives<'_> {
     fn collision_loaded(&self) -> bool {
         let ped = self.player();
         self.call(Native::HasCollisionLoadedAroundEntity, &mut cells(&ped), 2, 1).0[0] & 0xFF != 0
+    }
+    fn streamed(&self) -> Option<u64> {
+        crate::render::files::streamed()
     }
     fn time_scale(&self, scale: f32) {
         self.call(Native::SetTimeScale, &mut cells(&[u64::from(scale.to_bits())]), 1, 0);

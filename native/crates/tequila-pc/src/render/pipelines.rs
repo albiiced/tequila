@@ -1192,7 +1192,8 @@ impl Pipelines {
         let over = (count - most + most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there
+        // Evict idle graphics states before compute states because compute waits block up to 60 s.
+        let mut idle: Vec<(bool, u32, usize)> = there
             .iter()
             .enumerate()
             .map(|(i, m)| {
@@ -1200,16 +1201,16 @@ impl Pipelines {
                 // Speculative preloads are appended after drawn.bin/often.bin; evict the
                 // highest-index unused entries first so startup-named gameplay PSOs stay resident.
                 let key = if last == 0 { usize::MAX - i } else { i };
-                (last, key)
+                (m.is_compute(), last, key)
             })
-            .filter(|&(last, key)| {
+            .filter(|&(_, last, key)| {
                 let i = if last == 0 { usize::MAX - key } else { key };
                 last <= until && (last == 0 || !self.drawn) && !(self.keep_graphics && !there[i].is_compute()) && !(compute_stays && there[i].is_compute())
             })
             .collect();
         let (mut went, states): (Vec<usize>, Vec<_>) = oldest(&mut idle, over)
             .iter()
-            .filter_map(|&(last, key)| {
+            .filter_map(|&(_, last, key)| {
                 let i = if last == 0 { usize::MAX - key } else { key };
                 Some((i, there[i].take(until)?))
             })
@@ -1256,7 +1257,7 @@ impl Pipelines {
 }
 
 /// Keep the original index as the tie-breaker. Only the removal indices need sorting.
-fn oldest(idle: &mut [(u32, usize)], over: usize) -> &[(u32, usize)] {
+fn oldest<T: Ord>(idle: &mut [T], over: usize) -> &[T] {
     if over < idle.len() { idle.select_nth_unstable(over).0 } else { idle }
 }
 

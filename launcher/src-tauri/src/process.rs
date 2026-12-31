@@ -3240,12 +3240,23 @@ mod tests {
         // Manual values that differ from every profile.
         config.launch.subrender_workers = 6;
         config.launch.async_compute = false;
-        // This one follows the threads of the machine that runs the test.
+        // These follow the threads of the machine that runs the test.
         let hybrid = crate::cpu_profile::resolve("hybrid", &crate::cpu_profile::detect()).unwrap();
         let hybrid = (hybrid.workers.to_string(), !hybrid.async_compute);
-        for (profile, workers, async_off) in
-            [("custom", "6", true), ("safe", "5", false), ("hybrid", hybrid.0.as_str(), hybrid.1), ("x3d", "8", true)]
-        {
+        let x3d = crate::cpu_profile::resolve("x3d", &crate::cpu_profile::detect()).unwrap();
+        let x3d = (
+            match x3d.workers {
+                0 => "auto".to_owned(),
+                n => n.to_string(),
+            },
+            !x3d.async_compute,
+        );
+        for (profile, workers, async_off) in [
+            ("custom", "6", true),
+            ("safe", "5", false),
+            ("hybrid", hybrid.0.as_str(), hybrid.1),
+            ("x3d", x3d.0.as_str(), x3d.1),
+        ] {
             config.launch.cpu_profile = profile.into();
             let child = prepare_command(&config, root, Kind::Play).unwrap();
             let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
