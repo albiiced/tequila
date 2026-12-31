@@ -3032,3 +3032,42 @@ fn the_history_of_the_lamps_shadows_follows_their_atlases() {
     assert_eq!(atlas.bytes(), bytes);
     d.quiet();
 }
+
+/// The engine's draw and dispatch behind passes of ours in the same list. With `LARP_PC_DEFER_VIEWS=1` the frame's end in the middle turns the views'
+/// heaps: what comes has to find those the list began with.
+#[test]
+fn draws_and_dispatches_follow_inline_passes_in_the_same_list() {
+    use super::super::smooth::tests::{available, clean};
+    let Some((mut d, _, _)) = available(state_fixture()) else { return };
+    d.rec.dedup = true;
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    assert_eq!(dispatch_state(&mut d), DISPATCH_STATE);
+    // The colour target is still bound while it is read.
+    let target = d.rec.bound[0].tex.clone();
+    // SAFETY: a live texture.
+    let format = unsafe { target.resource.GetDesc() }.Format;
+    let size = [target.title.width as u32, target.title.height];
+    let ours = super::super::passes::texture(&d.gpu.device, size, format).unwrap();
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+    // SAFETY: a plain creation.
+    let other: ID3D12DescriptorHeap = unsafe { d.gpu.device.CreateDescriptorHeap(&desc) }.unwrap();
+    let reads = std::slice::from_ref(&target);
+    let lists = d.ran.lock().unwrap().tokens.len();
+    let views = d.r.clone();
+    for _ in 0..2 {
+        views.views.frame();
+        // SAFETY: the context is this thread's; both textures live until the list has run.
+        assert!(unsafe { d.rec.inline_copy(reads, &[], |list| super::super::rr_hit::copy(list, &target.resource, &ours, size)) });
+        // SAFETY: as above; only the heaps are changed.
+        assert_eq!(setters(|| assert!(unsafe { d.rec.inline_compute(reads, &[], &[], |list| list.SetDescriptorHeaps(&[Some(other.clone())])) })), ["SetDescriptorHeaps"]);
+        assert_eq!(draw_state(&mut d), DRAW_STATE);
+        // SAFETY: as above.
+        assert_eq!(setters(|| assert!(unsafe { d.rec.inline_compute(reads, &[], &[], |list| list.SetDescriptorHeaps(&[Some(other.clone())])) })), ["SetDescriptorHeaps"]);
+        assert_eq!(dispatch_state(&mut d), DISPATCH_STATE);
+    }
+    assert_eq!(d.ran.lock().unwrap().tokens.len(), lists, "no list was closed for them");
+    assert_eq!(d.results(1), [12]);
+    assert_eq!(d.ran.lock().unwrap().tokens.len(), lists + 1);
+    clean(&d.gpu);
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+}

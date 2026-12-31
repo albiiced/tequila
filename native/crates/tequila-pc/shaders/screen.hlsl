@@ -2,6 +2,7 @@
 //
 //   dxc -T vs_6_6 -E corner -Fo screen_corner.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -Fo screen_texel.dxil screen.hlsl
+//   dxc -T ps_6_6 -E split -Fo screen_split.dxil screen.hlsl
 //   dxc -T ps_6_6 -E pane -Fo screen_pane.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
@@ -143,10 +144,8 @@ float3 lifted(float3 c) {
     return y > 0.0 && y < LIT ? pq(nits * (1.0 + 10.0 * lift * (1.0 - smoothstep(-1.0, log2(LIT), log2(y))))) : c;
 }
 
-float4 texel(float4 pixel : SV_Position) : SV_Target {
-    float2 at = pixel.xy - origin;
-    if (any(at < 0.0) || any(at >= size))
-        return float4(0.0, 0.0, 0.0, 1.0);
+// The picture at a place on it (in pixels), as the window shows it without anything over it.
+float3 graded(float2 at) {
     Texture2D<float4> picture = ResourceDescriptorHeap[under];
     float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 ? !(what & UNDER_IS_PLAIN) : (what & UNDER_IS_BRIGHT) != 0), 1.0);
     if (what & UNDER_IS_PLAIN)
@@ -164,25 +163,56 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     }
     if ((what & (RENODX | LUT_GRADED)) == RENODX && white > 0.0)
         c.rgb = pq(tq_reno4(nits_of(c.rgb), float3(0.2627, 0.6780, 0.0593), white, peak_nits));
-    if (what & COVERED) {
-        Texture2D<float4> laid = ResourceDescriptorHeap[over];
-        // (Two pixels of the black are under the interface's edge.)
-        if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
-            c.rgb = 0.0;
-        float4 i = interface_at(laid, at / size);
-        if (what & IN_LIGHT) {
-            // (As the engine lays it over a picture itself: from Tequila's planes.rs. Where there is nothing of it the picture stays to the bit.)
-            if (any(i != 0.0))
-                c.rgb = pq(widened(pow(saturate(i.rgb), 2.2)) * shines + (1.0 - pow(saturate(i.a), 0.65)) * nits_of(c.rgb));
-            return float4(c.rgb, 1.0);
-        }
-        if (what & OVER_IS_PLAIN)
-            i = brought(i, (what & RENODX) ? shines : white);
-        if (what & OVER_IS_BRIGHT)
-            i = back(i);
-        c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
+    return c.rgb;
+}
+
+// The interface over that, at the same place.
+float3 covered(float3 c, float2 at) {
+    Texture2D<float4> laid = ResourceDescriptorHeap[over];
+    // (Two pixels of the black are under the interface's edge.)
+    if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
+        c = 0.0;
+    float4 i = interface_at(laid, at / size);
+    if (what & IN_LIGHT) {
+        // (As the engine lays it over a picture itself: from Tequila's planes.rs. Where there is nothing of it the picture stays to the bit.)
+        if (any(i != 0.0))
+            c = pq(widened(pow(saturate(i.rgb), 2.2)) * shines + (1.0 - pow(saturate(i.a), 0.65)) * nits_of(c));
+        return c;
     }
-    return float4(c.rgb, 1.0);
+    if (what & OVER_IS_PLAIN)
+        i = brought(i, (what & RENODX) ? shines : white);
+    if (what & OVER_IS_BRIGHT)
+        i = back(i);
+    return c * (1.0 - i.a) + i.rgb;
+}
+
+float4 texel(float4 pixel : SV_Position) : SV_Target {
+    float2 at = pixel.xy - origin;
+    if (any(at < 0.0) || any(at >= size))
+        return float4(0.0, 0.0, 0.0, 1.0);
+    float3 c = graded(at);
+    if (what & COVERED)
+        c = covered(c, at);
+    return float4(c, 1.0);
+}
+
+// Both at once, for Streamline: the picture without the interface, and the window's buffer with it. The interface is laid over the value that
+// was computed, not over what the first target keeps of it.
+struct Both {
+    float4 bare : SV_Target0;
+    float4 shown : SV_Target1;
+};
+
+Both split(float4 pixel : SV_Position) {
+    Both both;
+    both.bare = both.shown = float4(0.0, 0.0, 0.0, 1.0);
+    float2 at = pixel.xy - origin;
+    if (any(at < 0.0) || any(at >= size))
+        return both;
+    float3 c = graded(at);
+    both.bare.rgb = c;
+    both.shown.rgb = (what & COVERED) ? covered(c, at) : c;
+    return both;
 }
 
 // A panel of ours over it, texel for texel: from where it begins on, row by row, blue in the lowest byte.

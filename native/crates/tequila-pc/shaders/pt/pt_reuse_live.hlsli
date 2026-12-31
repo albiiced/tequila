@@ -68,7 +68,8 @@ void PtTally(uint index) {
 }
 
 void PtFlushTally() {
-#if PT_LEAN
+#if !PT_STATS
+#elif PT_LEAN
     [unroll] for (uint i = 0u; i < TALLIES; i += 4u) {
 #ifdef PT_TALLY_BYTES
         uint four = pt_tally[i >> 2u];

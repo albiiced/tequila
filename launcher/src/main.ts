@@ -391,6 +391,11 @@ function isAmdGpu(): boolean {
   return Boolean(hardware?.gpu && /\bamd\b|\bradeon\b/i.test(hardware.gpu))
 }
 
+/** AMD-only switches show as off on other cards; the saved choice is kept. */
+function notForThisGpu(key: string): boolean {
+  return (key === 'amdFoliageFix' || key === 'rdna2ShadowFix') && Boolean(hardware?.gpu) && !isAmdGpu()
+}
+
 function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
@@ -609,7 +614,7 @@ function getFieldDimState(key: string): DimState {
   if (key === 'beer_rr' && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Needs a GeForce RTX card: it runs on DLSS Ray Reconstruction.' }
   }
-  if ((key === 'amdFoliageFix' || key === 'rdna2ShadowFix') && hardware?.gpu && !isAmdGpu()) {
+  if (notForThisGpu(key)) {
     return { disabled: true, offHint: 'Only for AMD Radeon GPUs.' }
   }
   if (key === 'upscaler_sharpener') {
@@ -2682,7 +2687,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         value="${esc(val)}" placeholder="stable" aria-label="Mip bias mode or numeric offset">
       <datalist id="bias-modes">${field.choices?.map(([v]) => `<option value="${esc(v)}"></option>`).join('')}</datalist>`
   } else if (field.control === 'toggle') {
-    const on = field.words ? val === field.words[1] : !!val
+    const on = !notForThisGpu(field.key) && (field.words ? val === field.words[1] : !!val)
     controlHtml = `
       ${extraAction}
       <label class="switch">

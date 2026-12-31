@@ -962,7 +962,10 @@ impl Recorder {
         let size = [rays.title.width as u32, rays.title.height];
         let ours = held(&FRAMES).place_words(&r.device, size, now)?;
         // SAFETY: as above; ours stays while a list may use it.
-        let done = unsafe { self.aside_at(std::slice::from_ref(&rays), &[], |list| super::rr_hit::copy(list, &rays.resource, &ours, size)) };
+        let done = unsafe {
+            let (reads, record) = (std::slice::from_ref(&rays), |list: &ID3D12GraphicsCommandList7| super::rr_hit::copy(list, &rays.resource, &ours, size));
+            if self.raw_inline { self.inline_copy(reads, &[], record) } else { self.aside_at(reads, &[], record) }
+        };
         if done { Ok(()) } else { Err("no list to be had".into()) }
     }
 
@@ -986,9 +989,9 @@ impl Recorder {
                 return Err(format!("the rays are {size:?} and {:?} for a picture of {:?}", owners.size(), depth.size()));
             }
             let ours = held(&FRAMES).place_trace(&r.device, size, depth.tex.id, r.space.frames())?;
-            let done = self.aside_at(&[far.tex.clone(), owners.tex.clone()], &[], |list| {
-                super::rr_hit::copies(list, [(&far.tex.resource, &ours[0]), (&owners.tex.resource, &ours[1])], size);
-            });
+            let reads = [far.tex.clone(), owners.tex.clone()];
+            let record = |list: &ID3D12GraphicsCommandList7| super::rr_hit::copies(list, [(&far.tex.resource, &ours[0]), (&owners.tex.resource, &ours[1])], size);
+            let done = if self.raw_inline { self.inline_copy(&reads, &[], record) } else { self.aside_at(&reads, &[], record) };
             if done { Ok(()) } else { Err("no list to be had".into()) }
         }
     }
@@ -1046,7 +1049,9 @@ impl Recorder {
             };
             let mut done = Err("no list to be had".to_owned());
             let buffers = [(scales, 8), (frame, u64::from(FRAME_BYTES)), (counted.unwrap_or(0), 12)];
-            self.aside_reading(&read, &written, &buffers[..2 + usize::from(counted.is_some())], |list| done = energy(&r.device, list, &what));
+            let buffers = &buffers[..2 + usize::from(counted.is_some())];
+            let record = |list: &ID3D12GraphicsCommandList7| done = energy(&r.device, list, &what);
+            if self.raw_inline { self.inline_compute(&read, &written, buffers, record) } else { self.aside_reading(&read, &written, buffers, record) };
             done.inspect(|()| {
                 if BACKOFF.reset(rr::recover().then_some(now)) {
                     tracing::info!("Max Ray Tracing: active again");
@@ -1082,7 +1087,8 @@ impl Recorder {
             let (read, written) = ([samples.tex.clone(), owners.tex.clone()], outputs.map(|t| t.tex.clone()));
             let mut done = Err("no list to be had".to_owned());
             let buffers = counted.map(|va| (va, 12));
-            self.aside_reading(&read, &written, buffers.as_slice(), |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing, water));
+            let record = |list: &ID3D12GraphicsCommandList7| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing, water);
+            if self.raw_inline { self.inline_compute(&read, &written, buffers.as_slice(), record) } else { self.aside_reading(&read, &written, buffers.as_slice(), record) };
             done
         }
     }

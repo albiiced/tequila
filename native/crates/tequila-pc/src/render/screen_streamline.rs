@@ -456,6 +456,10 @@ pub(super) struct Record<'a> {
     pub(super) apart: bool,
     pub(super) keeps: &'a mut warp::Keeps,
     pub(super) holds: &'a mut Holds,
+    /// The window's buffer, still as shown, and its view.
+    pub(super) window: (&'a ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE),
+    /// Set if that was drawn here: it is a render target then and holds the picture and the interface, without the panels.
+    pub(super) drawn: &'a mut bool,
 }
 
 fn part([left, top]: [u32; 2], [width, height]: [u32; 2]) -> Extent {
@@ -579,14 +583,15 @@ impl Through {
         Turn { number, frame, ..turn }
     }
 
-    /// Tells Streamline of a frame that [`Turn::tells`], in the list that shows it, before the window's buffer is drawn into. What is shown in the place of
-    /// the picture, if anything: the same as Frame Warp turned it.
+    /// Tells Streamline of a frame that [`Turn::tells`], in the list that shows it, before the panels come over the window's buffer. What is shown in the
+    /// place of the picture, if anything: the same as Frame Warp turned it. An SDR frame that needs a HUD-less picture of its own and is not turned has
+    /// the window's buffer drawn here too ([`Record::drawn`]).
     ///
     /// # Safety
     /// As [`Pass::draw`].
     pub(super) unsafe fn records(&mut self, turn: &mut Turn, with: Record) -> Option<ID3D12Resource> {
         let (inputs, view) = turn.frame.as_ref()?;
-        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds, ui, panes, sheets, done } = with;
+        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds, ui, panes, sheets, done, window, drawn: window_drawn } = with;
         let reset = inputs.said.reset || turn.earlier.is_none();
         // The picture is turned before others are made of it, and Streamline is told how. (With black beside it nobody has said what part of the window such
         // a field is of.)
@@ -622,9 +627,22 @@ impl Through {
             tag_frame(set, || unsafe {
                 // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
                 if !direct {
+                    // In SDR and unturned the two draws differ in the interface alone: one draw writes both. It comes before the tags, as
+                    // Streamline may copy the HUD-less picture when it is tagged.
+                    let both = white == 0.0 && own.is_none()
+                        && pass.pipeline(device, format, Draw::Split).inspect_err(|why| tracing::debug!("frame generation: two draws: {why}")).is_ok();
                     barrier(list, &bare, Use::Home, Use::Target);
-                    let laid = Laid { under: picture, over: None, white, shines: None };
-                    let drawn = pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid);
+                    let drawn = if both {
+                        barrier(list, window.0, Use::Shown, Use::Target);
+                        let laid = Laid { under: picture, over: ui, white, shines: None };
+                        let drawn = pass.draw_split(device, list, n as u32, [self.view, window.1], canvas, size, format, &laid);
+                        // (The pipeline is there, so this draw does not fail.)
+                        *window_drawn = true;
+                        drawn
+                    } else {
+                        let laid = Laid { under: picture, over: None, white, shines: None };
+                        pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid)
+                    };
                     barrier(list, &bare, Use::Target, Use::Home);
                     drawn?;
                 }
@@ -919,6 +937,73 @@ mod tests {
         assert!(shown.iter().all(|p| sheets.all.iter().any(|s| s.holds(p))));
         assert!(panels.ready(&mut sheets.all, &growth, 1, Vec::new).unwrap().is_empty());
         assert!(jobs.try_recv().is_err());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn one_draw_into_both_targets_gives_the_bytes_of_the_two_draws() {
+        use super::super::super::testgpu::Gpu;
+        use super::super::tests::texture;
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).unwrap();
+        let scene = texture(&gpu, &all, 0x100, [64, 36], 28, |x, y| 0xff00_0000 | (x * 37 + y * 11) % 256 | ((x * 5 + y * 53) % 256) << 8 | ((x * 91 + y * 7) % 256) << 16);
+        // Premultiplied, with every coverage from none to all.
+        let ui = texture(&gpu, &all, 0x200, [48, 27], 28, |x, y| {
+            let a = (x * 4 + y) % 256;
+            a << 24 | (a * (y % 8) / 7) | (a * (x % 5) / 4) << 8 | (a / 2) << 16
+        });
+        let mut pass = Pass::new(&gpu.device).unwrap();
+        pass.wanted = || Wanted { exposure: 0.0, warmth: -0.05, lift: 0.0, scale: 0.75, at_edge: true, radar: true, zone: 1.0 };
+        let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 4, ..Default::default() };
+        // SAFETY: a plain creation.
+        let views: ID3D12DescriptorHeap = unsafe { gpu.device.CreateDescriptorHeap(&heap) }.unwrap();
+        let canvases = [
+            Canvas { size: [64, 36], picture: [64, 36], at: [0, 0] },
+            // Smaller than the picture, wider than the interface, and black above and below.
+            Canvas { size: [56, 30], picture: [56, 20], at: [0, 5] },
+        ];
+        for (format, canvas) in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM].into_iter().flat_map(|f| canvases.map(|c| (f, c))) {
+            // The two of the separate draws, then the two of the one draw.
+            let targets: [(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE); 4] = std::array::from_fn(|i| {
+                let desc = generate::plain(canvas.size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                let target = generate::texture(&gpu.device, &desc).unwrap();
+                // SAFETY: a slot of the heap's for a live texture.
+                unsafe {
+                    let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+                    let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * i };
+                    gpu.device.CreateRenderTargetView(&target, None, view);
+                    (target, view)
+                }
+            });
+            let part = |t: &Tex| (t.resource.clone(), DXGI_FORMAT(t.format as i32));
+            let ((under, under_format), (over, over_format)) = (part(&scene), part(&ui));
+            let under = Part { texture: &under, format: under_format, bright: false };
+            let over = Part { texture: &over, format: over_format, bright: false };
+            let mut read = Vec::new();
+            // SAFETY: an open list; everything lives until it has run.
+            gpu.run(|list| unsafe {
+                for (target, _) in &targets {
+                    barrier(list, target, Use::Home, Use::Target);
+                }
+                let bare = Laid { under, over: None, white: 0.0, shines: None };
+                let shown = Laid { under, over: Some(over), white: 0.0, shines: None };
+                pass.draw(&gpu.device, list, IN_THE_AIR as u32, targets[0].1, canvas, [64, 36], format, &bare).unwrap();
+                pass.draw(&gpu.device, list, 0, targets[1].1, canvas, [64, 36], format, &shown).unwrap();
+                pass.draw_split(&gpu.device, list, 1, [targets[2].1, targets[3].1], canvas, [64, 36], format, &shown).unwrap();
+                for (target, _) in &targets {
+                    barrier(list, target, Use::Target, Use::CopiedFrom);
+                    read.push(read_back(&gpu.device, list, target).unwrap());
+                }
+            });
+            let [bare, shown, split_bare, split_shown]: [Vec<u8>; 4] = std::array::from_fn(|i| {
+                let (bytes, rows) = &read[i];
+                let bytes = mapped(bytes).unwrap();
+                (0..canvas.size[1] as usize).flat_map(|y| bytes[y * rows.RowPitch as usize..][..4 * canvas.size[0] as usize].to_vec()).collect()
+            });
+            assert!(bare != shown, "the interface is to be seen");
+            assert!(split_bare == bare, "HUD-less, format {format:?}, {:?}", canvas.size);
+            assert!(split_shown == shown, "with the interface, format {format:?}, {:?}", canvas.size);
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

@@ -5,6 +5,12 @@
 #define PT_LEAN 0
 #endif
 
+// Nothing reads the hit counters back, so no kernel writes them; only the frame's number
+// (STAT_TICK) is still left. `-D PT_STATS=1` gives the counters again.
+#ifndef PT_STATS
+#define PT_STATS 0
+#endif
+
 cbuffer PtFrame : register(b0, space0) {
     float3 ray_x;       float depth_num;
     float3 ray_y;       float depth_mul;
@@ -131,12 +137,14 @@ float NearWeight(float3 P) {
 bool Counts(uint2 px) { return all((px & 15u) == 0u); }
 
 void AddCounts(uint counts[STAT_WORDS]) {
+#if PT_STATS
 #if PT_LEAN // A loop would keep the counts in memory all through the kernel.
     [unroll]
 #endif
     for (uint i = 0u; i < STAT_TICK; ++i) {
         if (counts[i] != 0u) stats.InterlockedAdd(4u * i, counts[i]);
     }
+#endif
     stats.InterlockedMax(4u * STAT_TICK, frame_index);
 }
 

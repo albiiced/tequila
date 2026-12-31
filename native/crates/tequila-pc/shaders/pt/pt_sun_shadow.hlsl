@@ -1,5 +1,8 @@
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I . -Fo pt_sun_shadow.dxil pt_sun_shadow.hlsl
 #define PT_SUN_ALPHA
+#ifndef PT_STATS
+#define PT_STATS 1 // Counted only when SUN_STATS_BOUND asks.
+#endif
 #ifndef PT_LEAN
 #define PT_LEAN 1
 #endif
@@ -52,6 +55,9 @@ static const uint SUN_STATS_BOUND = 4u;
 static const uint SUN_CLOUDS_VALID = 8u;
 static const uint SUN_CLOUDS_REQUIRED = 16u;
 static const uint MAX_CANDIDATES = 64u;
+// From here on the closest-hit walk blocks as well: whatever is nearer than 0.4 and gets
+// skipped, its second ray starts below this and finds the hit again.
+static const float SURE_BLOCK = 0.401;
 static const uint HIT_CLEAR = 0u;
 static const uint HIT_BLOCKED = 1u;
 static const uint HIT_UNKNOWN = 2u;
@@ -242,6 +248,20 @@ float CutoutHits(inout RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query, uint
 
 uint NearBlocker(float3 origin, float3 dir, float least, inout bool unknown,
                  inout SunTally tally) {
+    // Any hit first: a miss or a far hit answers without looking for the closest one.
+    {
+        bool doubt = unknown;
+        SunTally before = tally;
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> any_query;
+        RayDesc ray = MakeRay(origin, dir, least, FAR_RAY);
+        any_query.TraceRayInline(near_scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, NEAR_MASK, ray);
+        CutoutHits(any_query, 0u, ray, unknown, tally);
+        if (any_query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return HIT_CLEAR;
+        // With no hit records a near back face leaves the pixel unknown, so walk then.
+        if (any_query.CommittedRayT() >= SURE_BLOCK && sun_hit_record_count != 0u) return HIT_BLOCKED;
+        unknown = doubt;
+        tally = before;
+    }
     for (uint walk = 0u; walk < 2u; ++walk) {
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         RayDesc ray = MakeRay(origin, dir, least, FAR_RAY);
@@ -367,6 +387,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     bool live_clouds = false;
     float cover = CloudCover(P, live_clouds);
     if ((sun_bias_bound & SUN_CLOUDS_REQUIRED) != 0u && !live_clouds) return;
+    // Every outcome of every ray would be 0. The counters still want the rays.
+    if (cover == 0.0 && stock == 0.0 && (sun_bias_bound & SUN_STATS_BOUND) == 0u) {
+        mask_out[px] = 0.0;
+        return;
+    }
     float k = live_bias ? live_k : 0.0005;
     float lift = 0.0025 * abs(z);
     float3 origin = live_bias ? P + N * lift : P * 0.9995 + N * max(0.015, lift);

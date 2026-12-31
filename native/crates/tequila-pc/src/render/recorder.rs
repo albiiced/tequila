@@ -1201,6 +1201,11 @@ pub(crate) struct Recorder {
     v2: bool,
     active: Option<Pipe>,
     open: Option<Open>,
+    /// The descriptor heaps the open list was given when it began. An inline pass of ours puts exactly these back: [`Views::heaps`] may have turned
+    /// to another copy since.
+    heaps: [Option<ID3D12DescriptorHeap>; 2],
+    /// The cuts for raw rays and mirrored distances run inside the open list (`LARP_PC_RAW_INLINE=0`: in lists by themselves, as before).
+    pub(super) raw_inline: bool,
     /// Our list's number and the calls written down of it ([`listing`]).
     number: u64,
     calls: u32,
@@ -1420,6 +1425,8 @@ impl Recorder {
             recorder_opt: super::dlss_inputs::says("LARP_PC_RECORDER_OPT"),
             v2: super::dlss_inputs::says("LARP_PC_RECORDER_V2"),
             open: None,
+            heaps: Default::default(),
+            raw_inline: super::dlss_inputs::says("LARP_PC_RAW_INLINE"),
             token: 0,
             number: 0,
             calls: 0,
@@ -1596,7 +1603,8 @@ impl Recorder {
                     }
                 }
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
-                unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
+                self.heaps = r.views.heaps();
+                unsafe { open.list.SetDescriptorHeaps(&self.heaps) };
                 work::begins(&open);
                 self.open = Some(open);
             }
@@ -1839,6 +1847,68 @@ impl Recorder {
         self.tracker.memory();
         self.worked = true;
         self.end();
+        true
+    }
+
+    /// As [`Self::aside_at`] for copies only, but inside the open list. Nothing the list has bound changes.
+    ///
+    /// # Safety
+    /// See [`Self::begin`]. `f` records copies and barriers, nothing that binds.
+    #[track_caller]
+    pub(super) unsafe fn inline_copy(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.inline_pass(reads, writes, &[], false, f) }
+    }
+
+    /// As [`Self::aside_reading`] for a compute program of ours, but inside the open list. `f` may set other heaps, a compute signature and a
+    /// pipeline; the list gets its heaps back and everything is bound anew for what comes.
+    ///
+    /// # Safety
+    /// See [`Self::begin`]. `f` changes no state of the list besides those.
+    #[track_caller]
+    pub(super) unsafe fn inline_compute(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.inline_pass(reads, writes, buffers, true, f) }
+    }
+
+    #[track_caller]
+    unsafe fn inline_pass(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], compute: bool, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        if !unsafe { self.begin() } {
+            return false;
+        }
+        self.tracker.others();
+        reads.iter().chain(writes).for_each(|t| self.tracker.open(t));
+        let at = Location::caller();
+        let kind = if clock::running().is_some() { clock::ours_kind(at) } else { clock::ASIDE };
+        self.mark(kind, || clock::ours_name(at));
+        // (The list stays the engine's: `Touch::ours` is not ours to say.)
+        if let Some(touch) = self.touch() {
+            reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
+            touch.writes.extend(writes.iter().map(|t| t.id));
+            if !buffers.is_empty() && track_helper_reads() {
+                for &(va, len) in buffers {
+                    touch.bytes(va, len, false);
+                }
+            }
+        }
+        if compute {
+            // While the engine's signatures are still the ones set: its static CBVs end before our writes.
+            self.release_for_write(None);
+            // Earlier writes come before our root views of buffers, which no texture barrier speaks of.
+            self.tracker.memory();
+        }
+        let Some(list) = commands(&self.open, None) else { return false };
+        self.tracker.emit(list);
+        f(list);
+        reads.iter().chain(writes).for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
+        self.tracker.memory();
+        self.worked = true;
+        if compute {
+            // SAFETY: an open list of ours; the heaps it began with.
+            unsafe { state_call!(list, SetDescriptorHeaps(&self.heaps)) };
+            self.reset_list_state();
+        }
         true
     }
 
@@ -2157,7 +2227,7 @@ impl Recorder {
 
     /// A new list has no inherited bindings, even when its COM address is reused.
     /// External passes (including DLSS and PT) record in isolated lists via aside/alone.
-    /// Any future inline bundle or heap replacement must also invalidate these shadows.
+    /// Inline passes that replace heaps or bindings ([`Self::inline_compute`]) must also invalidate these shadows.
     fn reset_list_state(&mut self) {
         self.active = None;
         self.state = 0;

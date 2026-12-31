@@ -78,6 +78,9 @@ void CountPair(uint at, uint own, uint other_at, uint other) {
 uint Four(uint packed, uint n) { return (packed >> (4u * n)) & 15u; }
 
 void FlushTally(Tally tally, bool exposed, bool replaced) {
+#if !PT_STATS
+    if (WaveIsFirstLane()) stats.InterlockedMax(4u * STAT_TICK, frame_index);
+#else
     CountPair(STAT_REAL_HIT, Four(tally.rays, 0u), STAT_REAL_MISS, Four(tally.rays, 1u));
     CountPair(STAT_REAL_UNKNOWN, Four(tally.rays, 2u), STAT_REAL_SUN_LIT, Four(tally.rays, 3u));
     CountPair(STAT_REAL_RIS_LIT, Four(tally.rays, 4u), STAT_REAL_INVALID, Four(tally.rays, 5u));
@@ -100,6 +103,7 @@ void FlushTally(Tally tally, bool exposed, bool replaced) {
             CountPair(STAT_REAL_REASONS + r, Four(tally.reasons.x, r), STAT_REAL_REASONS + r, 0u);
         }
     }
+#endif
     [unroll] for (uint c = 0u; c < 8u; c += 2u) {
         CountPair(STAT_REAL_OOB_SUBCASES + c, Four(tally.cases, c), STAT_REAL_OOB_SUBCASES + c + 1u, Four(tally.cases, c + 1u));
     }

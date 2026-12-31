@@ -97,6 +97,9 @@ uint2 PrevBlockOffset(uint frame) {
 }
 
 void RecordTraceStats(bool traced, bool hit, bool skipped) {
+#if !PT_STATS
+    if (WaveIsFirstLane()) stats.InterlockedMax(4u * STAT_TICK, frame_index);
+#else
     uint w_traced = WaveActiveCountBits(traced);
     uint w_hit = WaveActiveCountBits(hit);
     uint w_miss = w_traced - w_hit;
@@ -108,6 +111,7 @@ void RecordTraceStats(bool traced, bool hit, bool skipped) {
         if (w_skipped != 0u) stats.InterlockedAdd(4u * STAT_SKIPPED, w_skipped);
         stats.InterlockedMax(4u * STAT_TICK, frame_index);
     }
+#endif
 }
 
 [RootSignature(PT_AO_TRACE_ROOT)]

@@ -234,17 +234,25 @@ impl Store {
         }
         // Only compute lanes exchange the search lists. At the ends we
         // also release the build bench and publish the guide SRV.
-        if matches!(program, 0 | 4) {
-            rays::barrier(list);
-        } else {
-            let barrier = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            };
-            rays::emit(list, &[barrier]);
-        }
+        let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let read = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        let (after, access) = match program {
+            // take only reads the bench: later unpacking, builds and copies
+            // may overwrite it. Edge::Built has already published the structures.
+            0 => (
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY,
+                uav | read | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+            ),
+            4 => (D3D12_BARRIER_SYNC_COMPUTE_SHADING, read | uav),
+            _ => (D3D12_BARRIER_SYNC_COMPUTE_SHADING, uav),
+        };
+        let barrier = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: after,
+            AccessBefore: uav,
+            AccessAfter: access,
+        };
+        rays::emit(list, &[barrier]);
     }
 
     fn take(&self, list: &ID3D12GraphicsCommandList7, frame: u64, scene: u64, from: u64, count: u32) -> Build {

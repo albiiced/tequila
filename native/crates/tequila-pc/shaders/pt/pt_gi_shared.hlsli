@@ -359,24 +359,31 @@ void PtFlushFour(RWByteAddressBuffer words, uint at, uint four) {
 }
 
 void FlushOobSubcases(uint fours[PT_OOB_SUBCASES]) {
+#if PT_STATS
     [unroll] for (uint i = 0u; i < 3u; ++i) PtFlushFour(stats, 4u * STAT_REAL_OOB_SUBCASES + 16u * i, fours[i]);
+#endif
 }
 
 // `first` is set for one lane of the dispatch, which leaves the frame's number.
 void FlushCounts(uint counts[STAT_WORDS], uint reasons[PT_UNKNOWN_REASONS], bool first) {
+#if PT_STATS
     [unroll] for (uint i = 0u; i < 4u; ++i) PtFlushFour(stats, 16u * i, counts[i]);
     [unroll] for (uint r = 0u; r < 4u; ++r) PtFlushFour(stats, 4u * STAT_REAL_REASONS + 16u * r, reasons[r]);
+#endif
     if (first) stats.InterlockedMax(4u * STAT_TICK, frame_index);
 }
 #else
 void FlushOobSubcases(uint oob_subcases[PT_OOB_SUBCASES]) {
+#if PT_STATS
     [unroll] for (uint s = 0u; s < PT_OOB_SUBCASES; ++s) {
         uint found = WaveActiveSum(oob_subcases[s]);
         if (WaveIsFirstLane() && found != 0u) stats.InterlockedAdd(4u * (STAT_REAL_OOB_SUBCASES + s), found);
     }
+#endif
 }
 
 void FlushCounts(uint counts[STAT_WORDS], uint reasons[PT_UNKNOWN_REASONS]) {
+#if PT_STATS
     [unroll] for (uint i = 0u; i <= STAT_REAL_SUN_REFUSED; ++i) {
         counts[i] = WaveActiveSum(counts[i]);
     }
@@ -384,6 +391,7 @@ void FlushCounts(uint counts[STAT_WORDS], uint reasons[PT_UNKNOWN_REASONS]) {
         uint found = WaveActiveSum(reasons[r]);
         if (WaveIsFirstLane() && found != 0u) stats.InterlockedAdd(4u * (STAT_REAL_REASONS + r), found);
     }
+#endif
     if (WaveIsFirstLane()) AddCounts(counts);
 }
 #endif

@@ -117,8 +117,9 @@ impl Recorder {
                 }
                 return r.why("Ray Reconstruction: how far mirrored light went is not where it was looked for");
             };
-            // Keep the lease across aside_at: the list may not even be open when place returns.
-            let done = self.aside_at(std::slice::from_ref(from), &[], |list| copy(list, &from.resource, &ours, size));
+            // Keep the lease until the copy is recorded: the list may not even be open when place returns.
+            let (reads, record) = (std::slice::from_ref(from), |list: &ID3D12GraphicsCommandList7| copy(list, &from.resource, &ours, size));
+            let done = if self.raw_inline { self.inline_copy(reads, &[], record) } else { self.aside_at(reads, &[], record) };
             if let Some((kept, _)) = held(&KEPT).current.as_mut().filter(|(_, t)| Arc::ptr_eq(t, &ours)) {
                 kept.of = done.then_some((depth.id, now));
             }

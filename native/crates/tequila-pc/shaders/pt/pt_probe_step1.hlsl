@@ -171,18 +171,22 @@ void Step1Count(inout uint c[STEP1_STATS], uint stat) {
 }
 
 void Step1Flush(uint c[STEP1_STATS]) {
+#if PT_STATS
     [unroll] for (uint i = 0u; i < 4u; ++i) PtFlushFour(stats, 16u * i, c[i]);
+#endif
 }
 #else
 void Step1Count(inout uint c[STEP1_STATS], uint stat) { c[stat] = 1u; }
 
 void Step1Flush(uint c[STEP1_STATS]) {
+#if PT_STATS
     [unroll] for (uint i = 1u; i < STEP1_STATS; ++i) {
         uint sum = WaveActiveSum(c[i]);
         if (WaveIsFirstLane() && sum != 0u) {
             stats.InterlockedAdd(4u * i, sum);
         }
     }
+#endif
 }
 #endif
 
@@ -190,7 +194,9 @@ void Step1Flush(uint c[STEP1_STATS]) {
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u && id.y == 0u) {
+#if PT_STATS
         stats.InterlockedAdd(4u * STEP1_STAT_DISPATCHES, 1u);
+#endif
         stats.InterlockedAdd(4u * STAT_TICK, 1u);
     }
 

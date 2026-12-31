@@ -68,7 +68,9 @@ static const uint ONE_HIDDEN       = 1u << 8u;
 static const uint ONE_SUN_LIT      = 1u << 16u;
 
 void Count(uint at, uint found) {
+#if PT_STATS
     if (found != 0u) stats.InterlockedAdd(4u * at, found);
+#endif
 }
 
 // Each conversion must be valid independently. Two bad signs can otherwise
@@ -143,17 +145,16 @@ float3 LiveSunColor() {
     );
 }
 
-float3 SunAt(float3 from, float3 normal, float3 live_sun, inout uint2 counts) {
+// The air is the same for every ray of a pixel; the caller reads it once.
+float3 SunAt(float3 from, float3 normal, float3 live_sun, float3 air, bool air_valid, inout uint2 counts) {
     float facing = dot(normal, to_sun);
-    if (!any(live_sun > 0.0) || !(facing > 0.0) || !SeesSun(from)) return 0.0;
-    bool air_valid = false;
-    float3 air = PtSampleSunAir(sun_air, linear_clamp, air_valid);
-    if (!air_valid) return 0.0;
+    if (!any(live_sun > 0.0) || !air_valid || !(facing > 0.0) || !SeesSun(from)) return 0.0;
     counts.y += ONE_SUN_LIT;
     return live_sun * air * facing;
 }
 
-bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout uint2 counts, out float3 light) {
+bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, float3 air, bool air_valid,
+             inout uint2 counts, out float3 light) {
     light = 0.0;
     float3 at = origin + dir * struck.t;
     float3 normal = -dir;
@@ -172,7 +173,7 @@ bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout ui
     counts.y += tested * ONE_TESTED + hidden * ONE_HIDDEN;
     counts.x += found == IC_LIT ? ONE_CACHE_LIT : found == IC_OUTSIDE ? ONE_OUTSIDE : ONE_UNLIT;
     if (found != IC_LIT) return false;
-    float3 shaded = Exposure(SHADED_FROM_CACHE) * irradiance + SunAt(lookup, normal, live_sun, counts);
+    float3 shaded = Exposure(SHADED_FROM_CACHE) * irradiance + SunAt(lookup, normal, live_sun, air, air_valid, counts);
     light = Exposure(STOCK_FROM_SHADED) * shaded * HitAlbedo(at, counts) * (2.0 / TWO_PI);
     return PtFinite3(light);
 }
@@ -247,6 +248,9 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
     reference = max(Max3(stock), saturate(scale) * BOUNCE_LEAST_LIMIT);
     float limit = BOUNCE_FIREFLY * reference;
     float3 live_sun = bounce > 0.0 ? LiveSunColor() : 0.0;
+    bool air_valid = false;
+    float3 air = 0.0;
+    if (any(live_sun > 0.0)) air = PtSampleSunAir(sun_air, linear_clamp, air_valid);
     float open = 0.0;
     float replaced = 0.0;
     float3 light = 0.0;
@@ -261,7 +265,7 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
         open += smoothstep(NEAREST_STRIKE, gi_radius, struck.t);
         float share = saturate(bounce * (1.0 - smoothstep(NEAREST_STRIKE, gi_bounce_radius, struck.t)));
         float3 bounced;
-        if (!(share > 0.0) || !Bounced(origin, dir, struck, live_sun, counts, bounced)) continue;
+        if (!(share > 0.0) || !Bounced(origin, dir, struck, live_sun, air, air_valid, counts, bounced)) continue;
         replaced += share;
         light += share * ClampFirefly(bounced, limit, counts);
     }
