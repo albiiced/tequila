@@ -20,11 +20,12 @@ pub(super) struct Companions {
 }
 
 impl Companions {
-    pub(super) fn find(items: &[install::Item], kind: &str) -> Result<Companions> {
+    /// `extras`: the release has only optional parts, which are installed then.
+    pub(super) fn find(items: &[install::Item], kind: &str, extras: bool) -> Result<Companions> {
         // (Under a folder the game knows, everything keeps its place anyway.)
         let loose = |rel: &str| {
             !rel.split('/').any(|dir| {
-                left_out(dir, kind)
+                (left_out(dir, kind) && !(extras && extra(dir)))
                     || ["mods", "plugins", "scripts", "profiles"]
                         .iter()
                         .any(|known| install::same(dir, known))
@@ -420,6 +421,25 @@ mod tests {
                 !installed.iter().any(|f| f.starts_with("scripts/unnamed/")),
                 "{installed:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sounds_in_an_optional_only_release_go_with_their_script() -> Result<()> {
+        for part in ["optional", "examples"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let src = root.join("in/pack");
+            put(&src, &format!("Release/{part}/Extra/move.luau"), b"play(\"sounds/fire.wav\")")?;
+            put(&src, &format!("Release/{part}/Extra/sounds/fire.wav"), b"a")?;
+            // (Makes another folder the shallowest.)
+            put(&src, &format!("{part}/other.luau"), b"-- other")?;
+            add(root, &[src], false, None)?;
+            let installed = files(root)?;
+            for rel in ["scripts/move.luau", "scripts/sounds/fire.wav"] {
+                assert!(installed.iter().any(|f| f == rel), "{part} {rel}: {installed:?}");
+            }
         }
         Ok(())
     }

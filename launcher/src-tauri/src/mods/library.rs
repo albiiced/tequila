@@ -953,9 +953,9 @@ fn route(
     let mut skipped = Vec::new();
     let mut beside = Vec::new();
     let payload = payload_folder(items, kind);
-    let companions = extras::Companions::find(items, kind)?;
-    let mut patches = extras::Patches::default();
     let extras = only_extras(items, kind);
+    let companions = extras::Companions::find(items, kind, extras)?;
+    let mut patches = extras::Patches::default();
     if extras {
         notes.push(
             "This package only has files under optional or examples folders, so those were installed."
