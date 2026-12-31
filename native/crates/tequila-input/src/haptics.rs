@@ -124,6 +124,17 @@ const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 const SOUND_STOP_HASH: u32 = 0x7585_d45d;
 const RADIO_SEEN_MAX: usize = 64;
 
+/// The title's speech line start, `(line, params) -> byte`, and its first 12
+/// bytes (eight register pushes, position independent). Detoured only to log
+/// each line under `LARP_HAPTICS_LOG`.
+const LINE_PLAY: usize = 0x1aa_9bb0;
+const LINE_PLAY_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+static LINE_PLAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Most bytes of a line's name that are logged.
+const LINE_NAME_MAX: usize = 96;
+/// Room for effect hashes in a line's parameters.
+const LINE_EFFECTS_MAX: usize = 4;
+
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
 /// The mixer's and the controller's rate.
@@ -1084,6 +1095,117 @@ fn start_trigger_rumble() {
     set_strength(TRIGGER_KEY, trigger_strength() * gain);
 }
 
+type LinePlay = unsafe extern "system" fn(usize, usize) -> u8;
+
+/// What the log says about a played line; `None` where it could not be read.
+#[derive(Default)]
+struct SpeechLine {
+    names: [Option<String>; 2],
+    volume_type: Option<u32>,
+    route_hash: Option<u32>,
+    conv_vol: Option<u32>,
+    player_idx: Option<u8>,
+    effect_count: Option<u32>,
+    effect_hashes: [Option<u32>; LINE_EFFECTS_MAX],
+}
+
+/// `N` bytes of our own process; none for an address that is not readable.
+fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    if at == 0 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let mut got = 0;
+    // SAFETY: reads into `out`; a bad address only fails.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), N, &mut got) };
+    (ok != 0 && got == N).then_some(out)
+}
+
+fn peek_u32(base: usize, offset: usize) -> Option<u32> {
+    (base != 0).then(|| peek(base.wrapping_add(offset)))?.map(u32::from_le_bytes)
+}
+
+fn peek_pointer(base: usize, offset: usize) -> Option<usize> {
+    let value = (base != 0).then(|| peek(base.wrapping_add(offset)))?.map(usize::from_le_bytes)?;
+    (value != 0).then_some(value)
+}
+
+/// The string at `at` up to its NUL, [`LINE_NAME_MAX`] bytes or the first
+/// unreadable byte, whichever comes first.
+fn peek_name(at: usize) -> Option<String> {
+    peek::<1>(at)?;
+    let bytes: Vec<u8> = (0..LINE_NAME_MAX)
+        .map_while(|i| peek::<1>(at.wrapping_add(i)).map(|[b]| b).filter(|&b| b != 0))
+        .collect();
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_speech_line(line: usize, params: usize) -> SpeechLine {
+    let desc = peek_pointer(line, 0x30).unwrap_or(0);
+    let effect_count = peek_u32(params, 0xd4).map(|n| n.min(LINE_EFFECTS_MAX as u32));
+    SpeechLine {
+        names: [0x00, 0x08].map(|offset| peek_pointer(desc, offset).and_then(peek_name)),
+        volume_type: peek_u32(desc, 0x10),
+        route_hash: peek_u32(params, 0x60),
+        conv_vol: peek_u32(params, 0x94),
+        player_idx: (params != 0).then(|| peek::<1>(params.wrapping_add(0x194))).flatten().map(|[b]| b),
+        effect_count,
+        effect_hashes: std::array::from_fn(|i| {
+            (i < effect_count.unwrap_or(0) as usize).then(|| peek_u32(params, 0xc4 + i * 4)).flatten()
+        }),
+    }
+}
+
+/// The fields of the log line. Names are quoted and escaped, hashes are hex,
+/// `-` stands for what could not be read.
+fn speech_line_text(info: &SpeechLine, speaker_live: bool, result: u8) -> String {
+    fn or_dash(value: Option<String>) -> String {
+        value.unwrap_or_else(|| "-".to_owned())
+    }
+    let name = |i: usize| or_dash(info.names[i].as_ref().map(|n| format!("{n:?}")));
+    let hex = |v: Option<u32>| or_dash(v.map(|v| format!("{v:#010x}")));
+    let count = info.effect_count.map_or(0, |n| (n as usize).min(LINE_EFFECTS_MAX));
+    let effects: Vec<String> = info.effect_hashes[..count].iter().map(|&h| hex(h)).collect();
+    format!(
+        "name0={} name1={} volume_type={} route_hash={} conv_vol={} player_idx={} effect_count={} effect_hashes=[{}] speaker_live={speaker_live} result={result}",
+        name(0),
+        name(1),
+        or_dash(info.volume_type.map(|v| v.to_string())),
+        hex(info.route_hash),
+        or_dash(info.conv_vol.map(|v| v.to_string())),
+        or_dash(info.player_idx.map(|v| v.to_string())),
+        or_dash(info.effect_count.map(|_| count.to_string())),
+        effects.join(","),
+    )
+}
+
+/// The title's line start, logged once it has run: the route it takes sets the
+/// player index. Changes nothing.
+unsafe extern "system" fn line_play(line: usize, params: usize) -> u8 {
+    let original = LINE_PLAY_ORIGINAL.load(Ordering::Acquire);
+    // SAFETY: the trampoline runs the displaced pushes and jumps back.
+    let result = unsafe { std::mem::transmute::<usize, LinePlay>(original)(line, params) };
+    let info = read_speech_line(line, params);
+    tracing::info!("haptics: speech line_play {}", speech_line_text(&info, speaker_live(), result));
+    result
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_line_play(base: usize, size: usize) {
+    let ours: LinePlay = line_play;
+    let placed = LINE_PLAY + LINE_PLAY_PROLOGUE.len() <= size
+        // SAFETY: eight whole pushes of a function in mapped code; the hook has its signature.
+        && unsafe {
+            larp_loader::detour(base + LINE_PLAY, &LINE_PLAY_PROLOGUE, &[], ours as usize, &LINE_PLAY_ORIGINAL)
+        }
+        .is_ok();
+    if !placed {
+        tracing::warn!("haptics: speech lines are not logged, the title's line start is not as expected");
+    }
+}
+
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it).
@@ -1121,6 +1243,10 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         return;
     }
     LOG.store(crate::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    if LOG.load(Ordering::Relaxed) {
+        // SAFETY: the caller's promise.
+        unsafe { hook_line_play(base, size) };
+    }
     BAND.store(ps5_feel, Ordering::Relaxed);
     GAIN.store(
         gain_from_env(feel.gain).to_bits(),
@@ -2236,6 +2362,40 @@ mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_speech_line_is_read_and_formatted_within_bounds() {
+        let long = [b'a'; LINE_NAME_MAX + 8];
+        let quoted = b"q\"\n\0tail";
+        let mut desc = [0u8; 0x14];
+        desc[..8].copy_from_slice(&(quoted.as_ptr() as usize).to_le_bytes());
+        desc[8..16].copy_from_slice(&(long.as_ptr() as usize).to_le_bytes());
+        desc[16..].copy_from_slice(&3u32.to_le_bytes());
+        let mut line = [0u8; 0x38];
+        line[0x30..].copy_from_slice(&(desc.as_ptr() as usize).to_le_bytes());
+        let mut params = [0u8; 0x195];
+        params[0x60..0x64].copy_from_slice(&0xabu32.to_le_bytes());
+        params[0xc4..0xc8].copy_from_slice(&1u32.to_le_bytes());
+        params[0xd4..0xd8].copy_from_slice(&9u32.to_le_bytes());
+        params[0x194] = 2;
+
+        let info = read_speech_line(line.as_ptr() as usize, params.as_ptr() as usize);
+        assert_eq!(info.names[1].as_deref().map(str::len), Some(LINE_NAME_MAX));
+        assert_eq!(info.effect_count, Some(4));
+        let text = speech_line_text(&info, true, 1);
+        assert!(text.starts_with(r#"name0="q\"\n" name1="aaaa"#), "{text}");
+        assert!(text.ends_with(
+            "volume_type=3 route_hash=0x000000ab conv_vol=0 player_idx=2 effect_count=4 \
+             effect_hashes=[0x00000001,0x00000000,0x00000000,0x00000000] speaker_live=true result=1"
+        ), "{text}");
+
+        assert_eq!(
+            speech_line_text(&read_speech_line(0, 0), false, 0),
+            "name0=- name1=- volume_type=- route_hash=- conv_vol=- player_idx=- effect_count=- \
+             effect_hashes=[] speaker_live=false result=0"
+        );
+        assert_eq!(peek_name(8), None);
+    }
 
     #[test]
     fn the_bluetooth_stream_sleeps_for_most_of_a_wait() {
